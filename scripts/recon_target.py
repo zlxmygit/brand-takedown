@@ -10,21 +10,21 @@ import ipaddress
 import json
 import os
 from pathlib import Path
-import platform
 import re
-import struct
-import subprocess
 import sys
-import tempfile
 import uuid
-from urllib.parse import quote, urlsplit
-import zlib
+from urllib.parse import quote, parse_qs
 
-from brand_registry import (COMMON_SECOND_LEVEL_PUBLIC_SUFFIXES, DEFAULT_REGISTRY_PATH, ROOT, check_target,
-                            is_allowlisted_url, load_brand_profile, normalize_hostname, profile_allowlist,
+from brand_registry import (DEFAULT_REGISTRY_PATH, ROOT, check_target, is_allowlisted_url,
+                            load_brand_profile, normalize_hostname, profile_allowlist,
                             profile_from_dir, sanitize_http_url, utc_now)
 from case_manager import assert_case_brand, case_profile, load_case, mutate_case
 from safe_http import fetch, resolve_addresses
+from domain_names import domain_candidates
+from dns_json import dns_answers
+from html_tools import HTMLBudgetError, MAX_HTML_CHARS, MAX_HTML_DEPTH, bounded_html
+from image_hash import (compute_image_dhash, compare_images_dhash, dhash_hamming_distance,
+                        _decode_png_luma, _decode_bmp_luma, _decode_image_luma)
 from storage import atomic_write_bytes, atomic_write_json, locked, private_dir, read_json, safe_path
 
 _atomic_write_json = atomic_write_json
@@ -44,17 +44,29 @@ _BLOCK_TAGS = {
 _SKIP_TEXT_TAGS = {"script", "style", "noscript", "svg", "template", "iframe"}
 _PHONE_TEXT_RE = re.compile(r"(?:(?:\+|00)\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?|\d{3}[\s.-])\d{3,4}[\s.-]\d{4}\b")
 _MAX_HTML_BYTES = 25 * 1024 * 1024
+_MAX_COMPARE_HTML_EVENTS = 120000
 
 
 class _VisibleTextExtractor(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
+        self._tag_stack: list[str] = []
         self._skip_stack: list[str] = []
         self._current: list[str] = []
+        self._events = 0
         self.paragraphs: list[str] = []
 
+    def _tick(self) -> bool:
+        self._events += 1
+        return self._events <= _MAX_COMPARE_HTML_EVENTS
+
     def handle_starttag(self, tag: str, attrs) -> None:
+        if not self._tick():
+            return
         t = tag.lower()
+        if len(self._tag_stack) >= MAX_HTML_DEPTH:
+            raise HTMLBudgetError("HTML nesting exceeds 256 levels")
+        self._tag_stack.append(t)
         if t in _SKIP_TEXT_TAGS:
             self._skip_stack.append(t)
             return
@@ -62,7 +74,13 @@ class _VisibleTextExtractor(HTMLParser):
             self._flush()
 
     def handle_endtag(self, tag: str) -> None:
+        if not self._tick():
+            return
         t = tag.lower()
+        for i in range(len(self._tag_stack) - 1, -1, -1):
+            if self._tag_stack[i] == t:
+                del self._tag_stack[i:]
+                break
         if t in _SKIP_TEXT_TAGS:
             for i in range(len(self._skip_stack) - 1, -1, -1):
                 if self._skip_stack[i] == t:
@@ -73,6 +91,8 @@ class _VisibleTextExtractor(HTMLParser):
             self._flush()
 
     def handle_data(self, data: str) -> None:
+        if not self._tick():
+            return
         if not self._skip_stack and data:
             self._current.append(data)
 
@@ -90,8 +110,21 @@ class _VisibleTextExtractor(HTMLParser):
 
 def _extract_visible_paragraphs(html: str) -> list[str]:
     parser = _VisibleTextExtractor()
-    parser.feed(html or "")
-    return parser.finish()
+    try:
+        parser.feed(bounded_html(html or ""))
+        return parser.finish()
+    except (AssertionError, RecursionError) as exc:
+        raise ValueError("Malformed HTML") from exc
+
+
+def _slice_html_for_compare(raw_html: str) -> str:
+    text = raw_html or ""
+    limit = MAX_HTML_CHARS - 1
+    if len(text) <= limit:
+        return text
+    tail_len = 65535
+    head_len = limit - tail_len - 1
+    return text[:head_len] + "\n" + text[-tail_len:]
 
 
 def _normalize_phone_digits(raw: str) -> str:
@@ -124,44 +157,60 @@ def _canonical_section_name(raw_id: str) -> str:
 
 
 def extract_storefront_fingerprints(html: str, headers_text: str = "") -> dict:
-    """Untrusted leads only: page text cannot establish ownership or infringement."""
-    combined = html + "\n" + headers_text
+    """Read bounded page-controlled identifiers; do not infer merchant ownership."""
+    clean_html = bounded_html(html)
+    combined = bounded_html(clean_html + "\n" + headers_text) if headers_text else clean_html
     ci_patterns = {
-        "shopify_domains": r"\b[a-z0-9][a-z0-9-]*\.myshopify\.com\b",
-        "stripe_publishable_keys": r"\bpk_live_[0-9a-zA-Z]{16,}\b",
-        "paypal_client_ids": r"paypal\.com/sdk/js\?[^\"']*client-id=([A-Za-z0-9_-]{12,})",
-        "paypal_merchant_ids": r"merchant-id=([A-Z0-9]{8,24})",
-        "meta_pixel_ids": r"fbq\(\s*['\"]init['\"]\s*,\s*['\"](\d{10,20})['\"]",
+        "shopify_domains": r"\b[a-z0-9][a-z0-9-]{0,62}\.myshopify\.com\b",
+        "stripe_publishable_keys": r"\bpk_live_[0-9a-zA-Z]{16,256}\b",
+        "paypal_merchant_ids": r"merchant-id=([A-Z0-9]{8,24})\b",
+        "meta_pixel_ids": r"fbq\(\s{0,64}['\"]init['\"]\s{0,64},\s{0,64}['\"](\d{10,20})['\"]",
     }
     result = {key: sorted(set(re.findall(pattern, combined, re.I))) for key, pattern in ci_patterns.items()}
+    client_ids = set()
+    # Non-overlapping bounded matches avoid rescanning the page from every prefix.
+    for match in re.finditer(r"\bpaypal\.com/sdk/js\?([^\s\"'<>]{0,4096})", combined, re.I):
+        try:
+            params = parse_qs(match[1].replace("&amp;", "&"), max_num_fields=64)
+        except ValueError:
+            continue
+        client_ids.update(
+            value for value in params.get("client-id", [])
+            if re.fullmatch(r"[A-Za-z0-9_-]{12,256}", value)
+        )
+    result["paypal_client_ids"] = sorted(client_ids)
     result["ga_ids"] = sorted(set(re.findall(r"(?<![A-Za-z0-9-])(?:G-[A-Z0-9]{6,14}|UA-\d{4,12}-\d{1,4})\b", combined)))
     result["platform_hint"] = "shopify" if result["shopify_domains"] or "cdn.shopify.com" in combined.lower() else "unknown"
     result["confidence"] = "UNVERIFIED_PAGE_CONTROLLED_LEADS"
     result["needs_checkout_probe"] = not any(result[k] for k in ("stripe_publishable_keys", "paypal_client_ids", "paypal_merchant_ids"))
 
-    title_match = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
+    title_match = re.search(r"<title[^>]{0,256}>(.*?)</title>", clean_html, re.I | re.S)
     page_title = " ".join(html_lib.unescape(title_match.group(1)).split()) if title_match else ""
     result["page_title"] = page_title[:200]
 
-    shop_id_match = re.search(r"(?:\"?shopId\"?\s*:\s*\"?|Shopify\.shopId\s*=\s*\"?|data-shop-id=[\"'])(\d{6,20})", combined, re.I)
+    shop_id_match = re.search(
+        r"(?:\"?shopId\"?\s{0,16}:\s{0,16}\"?|Shopify\.shopId\s{0,16}=\s{0,16}\"?|data-shop-id=[\"'])(\d{6,20})",
+        combined,
+        re.I,
+    )
     result["shopify_shop_id"] = shop_id_match.group(1) if shop_id_match else ""
 
     sec_candidates: set[str] = set()
-    for m in re.findall(r"\bshopify-section-([A-Za-z0-9_-]{2,120})", html):
+    for m in re.findall(r"\bshopify-section-([A-Za-z0-9_-]{2,120})", clean_html):
         canon = _canonical_section_name(m)
         if canon:
             sec_candidates.add(canon)
-    for m in re.findall(r'data-section-type=["\']([A-Za-z0-9_-]{2,80})["\']', html, re.I):
+    for m in re.findall(r'data-section-type=["\']([A-Za-z0-9_-]{2,80})["\']', clean_html, re.I):
         canon = _canonical_section_name(m)
         if canon:
             sec_candidates.add(canon)
     prefix_tokens: dict[str, set[str]] = {}
-    for attr_val in re.findall(r'(?:class|id)=["\']([^"\']{1,400})["\']', html, re.I):
+    for attr_val in re.findall(r'(?:class|id)=["\']([^"\']{1,400})["\']', clean_html, re.I):
         for tok in attr_val.split():
             m = re.match(r"^([a-z][a-z0-9]{1,10})(?:--|_)([a-z0-9][a-z0-9_-]{2,60})$", tok)
             if m and m.group(1) not in _GENERIC_CLASS_PREFIXES and not m.group(1).startswith("shopify"):
                 prefix_tokens.setdefault(m.group(1), set()).add(tok)
-    for prefix, toks in prefix_tokens.items():
+    for toks in prefix_tokens.values():
         if len(toks) >= 2:
             for tok in toks:
                 if any(k in tok for k in ("main", "product", "media", "text", "review", "slide", "grid", "param", "compare", "service", "subscribe", "accessory", "banner")):
@@ -169,31 +218,31 @@ def extract_storefront_fingerprints(html: str, headers_text: str = "") -> dict:
     result["custom_section_ids"] = sorted(sec_candidates)[:60]
 
     asset_matches = re.findall(
-        r"(?:https?:)?//[^\s\"'<>)]+/(?:cdn/shop/t/\d+/assets|cdn/shop/files|assets|compiled_assets)/([A-Za-z0-9._-]{2,120}\.(?:css|js|png|jpe?g|webp|svg|gif|woff2?))"
+        r"(?:https?:)?//[^\s\"'<>)]{1,1024}/(?:cdn/shop/t/\d{1,12}/assets|cdn/shop/files|assets|compiled_assets)/([A-Za-z0-9._-]{2,120}\.(?:css|js|png|jpe?g|webp|svg|gif|woff2?))"
         r"|/(?:assets|compiled_assets)/([A-Za-z0-9._-]{2,120}\.(?:css|js|png|jpe?g|webp|svg|gif|woff2?))",
-        html,
+        clean_html,
         re.I,
     )
     assets = sorted({(a or b).lower() for a, b in asset_matches if (a or b)})
     result["theme_asset_files"] = assets[:80]
 
     slugs = sorted({
-        s.lower() for s in re.findall(r"/products/([a-z0-9][a-z0-9_-]{1,120})(?:[/?#\"'<&\s]|$)", html, re.I)
+        s.lower() for s in re.findall(r"/products/([a-z0-9][a-z0-9_-]{1,120})(?:[/?#\"'<&\s]|$)", clean_html, re.I)
         if not s.lower().endswith((".js", ".css", ".json"))
     })
     result["product_slugs"] = slugs[:300]
 
-    visible_paragraphs = _extract_visible_paragraphs(html)
+    visible_paragraphs = _extract_visible_paragraphs(clean_html)
     visible_text = "\n".join(visible_paragraphs)
 
-    raw_emails = _EMAIL_RE.findall(visible_text) + re.findall(r"mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,24})", html, re.I)
+    raw_emails = _EMAIL_RE.findall(visible_text) + re.findall(r"mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,24})", clean_html, re.I)
     clean_emails = sorted({
         em.lower() for em in raw_emails
         if not em.lower().endswith(_IGNORE_EMAIL_EXTS)
     })
     result["contact_emails"] = clean_emails[:20]
 
-    phone_candidates = re.findall(r'href=["\']tel:([^"\']{7,40})["\']', html, re.I) + _PHONE_TEXT_RE.findall(visible_text)
+    phone_candidates = re.findall(r'href=["\']tel:([^"\']{7,40})["\']', clean_html, re.I) + _PHONE_TEXT_RE.findall(visible_text)
     phones_by_digits: dict[str, str] = {}
     for raw_p in phone_candidates:
         cleaned_p = " ".join(raw_p.split()).strip()
@@ -256,18 +305,27 @@ def _extract_vcard_field(vcard_array: object, field_name: str) -> list[str]:
     return values
 
 
+
 def _walk_rdap_entities(entities: object, inherited_roles: tuple[str, ...] = ()) -> list[tuple[tuple[str, ...], dict]]:
-    out: list[tuple[tuple[str, ...], dict]] = []
-    if not isinstance(entities, list):
+    out = []
+    if entities is None:
         return out
-    for ent in entities:
-        if not isinstance(ent, dict):
-            continue
-        own_roles = tuple(str(r).lower() for r in ent.get("roles", []) if str(r).strip())
-        roles = own_roles or inherited_roles
+    if not isinstance(entities, list):
+        raise ValueError("Invalid RDAP entities")
+    pending = [(e, inherited_roles, 0) for e in reversed(entities)]
+    while pending:
+        ent, inherited, depth = pending.pop()
+        if len(out) >= 2048 or depth > 16 or not isinstance(ent, dict):
+            raise ValueError("Invalid or excessive RDAP entity nesting")
+        raw_roles = ent.get("roles", [])
+        if not isinstance(raw_roles, list) or not all(isinstance(r, str) for r in raw_roles):
+            raise ValueError("Invalid RDAP entity roles")
+        roles = tuple(r.lower() for r in raw_roles) or inherited
         out.append((roles, ent))
-        if isinstance(ent.get("entities"), list):
-            out.extend(_walk_rdap_entities(ent.get("entities"), roles))
+        children = ent.get("entities", [])
+        if not isinstance(children, list) or len(children) + len(pending) + len(out) > 2048:
+            raise ValueError("Invalid or excessive RDAP entities")
+        pending.extend((e, roles, depth + 1) for e in reversed(children))
     return out
 
 
@@ -370,18 +428,9 @@ def parse_rdap_ip_json(payload: dict, queried_ip: str = "") -> dict:
     }
 
 
+
 def domain_rdap_candidates(host: str) -> list[str]:
-    """Generate ordered domain candidates from exact hostname up to registrable parent."""
-    clean = normalize_hostname(host)
-    if not clean or "." not in clean:
-        return []
-    labels = clean.split(".")
-    candidates: list[str] = []
-    for idx in range(0, max(1, len(labels) - 1)):
-        sub = ".".join(labels[idx:])
-        if "." in sub and sub not in COMMON_SECOND_LEVEL_PUBLIC_SUFFIXES:
-            candidates.append(sub)
-    return candidates
+    return domain_candidates(host)
 
 
 def _find_domain_rdap_service(bootstrap_doc: dict, domain: str) -> str:
@@ -446,15 +495,18 @@ def query_rdap(host: str) -> dict:
                 continue
             try:
                 response = fetch(service.rstrip("/") + "/domain/" + quote(candidate, safe=""))
+                if response.status != 200:
+                    last_error = f"RDAP HTTP {response.status} for {candidate}"
+                    continue
+                document = json.loads(response.body)
             except (ValueError, OSError) as exc:
                 last_error = f"RDAP transport error for {candidate}: {exc}"
                 continue
-            if response.status != 200:
-                last_error = f"RDAP HTTP {response.status} for {candidate}"
-                continue
-            document = json.loads(response.body)
             if not isinstance(document, dict) or document.get("errorCode") or document.get("objectClassName") != "domain":
                 last_error = f"Invalid RDAP domain response for {candidate}"
+                continue
+            if normalize_hostname(document.get("ldhName") or document.get("unicodeName") or "") != candidate:
+                last_error = f"RDAP object name differs from {candidate}"
                 continue
             return {
                 "ok": True,
@@ -466,7 +518,7 @@ def query_rdap(host: str) -> dict:
                 "use": "REGISTRATION_HINT_NOT_PROOF_OF_ABUSE",
             }
         raise ValueError(f"{last_error}; subdomains may require manual registered-domain lookup")
-    except (ValueError, OSError, KeyError, TypeError) as exc:
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, RecursionError) as exc:
         return {"ok": False, "requested_host": host, "queried_domain": host, "error": str(exc), "manual_lookup_required": True}
 
 
@@ -508,13 +560,15 @@ def query_ip_asn_doh(ip_str: str) -> dict:
         payload = json.loads(resp.body)
         if not isinstance(payload, dict):
             return {"ok": False, "error": "Invalid DoH JSON payload"}
-        for answer in payload.get("Answer", []) or []:
-            if isinstance(answer, dict) and answer.get("type") == 16:
-                parsed = _parse_cymru_txt_record(str(answer.get("data", "")))
-                if parsed:
-                    return {"ok": True, "source": "CYMRU_DOH_TXT", "queried_name": query_name, **parsed}
+        for answer in dns_answers(payload, query_name, 16):
+            parsed = _parse_cymru_txt_record(answer["data"])
+            if parsed:
+                network = ipaddress.ip_network(parsed["cidr"], strict=True)
+                if network.version != ip_obj.version or ip_obj not in network:
+                    raise ValueError("ASN prefix does not contain queried IP")
+                return {"ok": True, "source": "CYMRU_DOH_TXT", "queried_name": query_name, **parsed}
         return {"ok": False, "error": "No Cymru ASN TXT record returned"}
-    except (ValueError, OSError, KeyError, TypeError) as exc:
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, RecursionError) as exc:
         return {"ok": False, "error": str(exc)}
 
 
@@ -544,12 +598,18 @@ def query_ip_rdap(ip_str: str, bootstrap_cache: dict[int, dict] | None = None) -
         if resp.status != 200:
             raise ValueError(f"IP RDAP HTTP {resp.status}")
         document = json.loads(resp.body)
-        if not isinstance(document, dict) or document.get("errorCode"):
+        if not isinstance(document, dict) or document.get("errorCode") or document.get("objectClassName") != "ip network":
             raise ValueError("Invalid IP RDAP response document")
+        first = ipaddress.ip_address(document.get("startAddress", ""))
+        last = ipaddress.ip_address(document.get("endAddress", ""))
+        if first.version != ip_obj.version or last.version != ip_obj.version or not first <= ip_obj <= last:
+            raise ValueError("RDAP address range does not contain queried IP")
+        if document.get("ipVersion", f"v{ip_obj.version}") != f"v{ip_obj.version}":
+            raise ValueError("RDAP IP family differs from request")
         summary = parse_rdap_ip_json(document, queried_ip=norm_ip)
         rdap_source = resp.url
         rdap_ok = bool(summary)
-    except (ValueError, OSError, KeyError, TypeError) as exc:
+    except (ValueError, OSError, KeyError, TypeError, AttributeError, RecursionError) as exc:
         errors.append(str(exc))
 
     asn_source = "RIR_RDAP" if summary.get("asns") else ""
@@ -633,13 +693,26 @@ def compute_manifest_hmac(manifest: dict, key: str) -> str:
     return hmac.new(key.encode("utf-8"), _manifest_hmac_payload(manifest), hashlib.sha256).hexdigest()
 
 
+def _hmac_policy(hmac_key=None, require_hmac=False):
+    key = hmac_key if hmac_key is not None else os.environ.get("BRAND_TAKEDOWN_HMAC_KEY", "")
+    flag = os.environ.get("BRAND_TAKEDOWN_REQUIRE_HMAC", "").strip().lower()
+    if flag not in ("", "0", "1", "false", "true"):
+        raise ValueError("BRAND_TAKEDOWN_REQUIRE_HMAC must be 0 or 1")
+    required = require_hmac or bool(key) or bool(os.environ.get("BRAND_TAKEDOWN_HMAC_KEY")) or flag in ("1", "true")
+    if required and not key:
+        raise ValueError("HMAC policy requires BRAND_TAKEDOWN_HMAC_KEY")
+    return key, required
+
+
 def verify_manifest(directory: Path, *, hmac_key: str | None = None, require_hmac: bool = False) -> dict:
     directory = safe_path(directory)
     manifest = read_json(directory / "evidence-manifest.json")
     if manifest.get("files") != _entries(directory):
         raise ValueError("EVIDENCE INTEGRITY FAILURE: changed, missing or unsealed files")
-    key = hmac_key if hmac_key is not None else os.environ.get("BRAND_TAKEDOWN_HMAC_KEY", "")
+    key, require_hmac = _hmac_policy(hmac_key, require_hmac)
     if "hmac_sha256" in manifest:
+        if manifest.get("hmac_algorithm") != "HMAC-SHA256":
+            raise ValueError("EVIDENCE INTEGRITY FAILURE: unsupported HMAC algorithm")
         if not key:
             raise ValueError("EVIDENCE INTEGRITY FAILURE: HMAC-protected manifest requires BRAND_TAKEDOWN_HMAC_KEY")
         expected = compute_manifest_hmac(manifest, key)
@@ -651,18 +724,18 @@ def verify_manifest(directory: Path, *, hmac_key: str | None = None, require_hma
 
 
 def build_evidence_manifest(evidence_dir: Path, target_url: str, direct_dns_ips: list[str], proxy_used: bool,
-                            *, hmac_key: str | None = None) -> dict:
+                            *, hmac_key: str | None = None, require_hmac: bool = False) -> dict:
+    key, required = _hmac_policy(hmac_key, require_hmac)
     evidence_dir = private_dir(evidence_dir)
     with locked(evidence_dir / ".evidence.lock"):
         if (evidence_dir / "evidence-manifest.json").exists():
-            return verify_manifest(evidence_dir, hmac_key=hmac_key)
+            return verify_manifest(evidence_dir, hmac_key=key, require_hmac=required)
         entries = _entries(evidence_dir)
         if not entries:
             raise ValueError("Cannot seal an empty capture")
         manifest = {"schema_version": 2, "capture_id": evidence_dir.name, "target_url": target_url,
                     "captured_at_utc": utc_now(), "direct_dns_ips": direct_dns_ips,
                     "http_fetch_used_proxy": bool(proxy_used), "files": entries}
-        key = hmac_key if hmac_key is not None else os.environ.get("BRAND_TAKEDOWN_HMAC_KEY", "")
         if key:
             manifest["hmac_algorithm"] = "HMAC-SHA256"
             manifest["hmac_sha256"] = compute_manifest_hmac(manifest, key)
@@ -679,7 +752,8 @@ def verify_capture(case_dir: Path, capture_id: str, *, hmac_key: str | None = No
     manifest_path = directory / "evidence-manifest.json"
     if hashlib.sha256(safe_path(manifest_path).read_bytes()).hexdigest() != record["manifest_sha256"]:
         raise ValueError("Manifest digest differs from the case's original seal")
-    return verify_manifest(directory, hmac_key=hmac_key, require_hmac=require_hmac)
+    required = require_hmac or case_profile(case_dir).get("require_evidence_hmac", False)
+    return verify_manifest(directory, hmac_key=hmac_key, require_hmac=required)
 
 
 def refresh_case_manifest(case_dir: Path, *, hmac_key: str | None = None, require_hmac: bool = False) -> dict:
@@ -694,6 +768,7 @@ def refresh_case_manifest(case_dir: Path, *, hmac_key: str | None = None, requir
 def run_recon(target_url: str, case_dir: Path, allowlist_domains=None, proxy=None, referer=None) -> dict:
     data = load_case(case_dir)
     profile = case_profile(case_dir)
+    _hmac_policy(require_hmac=profile.get("require_evidence_hmac", False))
     url = check_target(target_url, profile)
     if url not in data["target_urls"]:
         raise ValueError("Target URL is not registered in this case")
@@ -714,15 +789,23 @@ def run_recon(target_url: str, case_dir: Path, allowlist_domains=None, proxy=Non
         atomic_write_json(directory / "headers.json", response.headers)
         report.update(final_url=response.url, http_status=response.status, peer_ip=response.peer_ip,
                       redirect_hops=response.hops, tls_sha256=response.tls_sha256,
-                      fingerprints=extract_storefront_fingerprints(response.body.decode("utf-8", errors="replace")))
+                      fingerprint_status="NOT_ANALYZED")
         report["capture_status"] = "CAPTURED" if 200 <= response.status < 300 and response.body else "PARTIAL"
+        # Analysis is optional enrichment; it cannot invalidate saved HTTP evidence.
+        try:
+            report["fingerprints"] = extract_storefront_fingerprints(response.body.decode("utf-8", errors="replace"))
+            report["fingerprint_status"] = "ANALYZED"
+        except (ValueError, OSError, TypeError, RecursionError) as exc:
+            report["fingerprint_status"] = "ANALYSIS_FAILED"
+            report["fingerprint_error"] = str(exc)
     except (ValueError, OSError) as exc:
         report["error"] = str(exc)
     ip_candidates = [*( [report["peer_ip"]] if report.get("peer_ip") else [] ), *(dns.get("A") or []), *(dns.get("AAAA") or [])]
     report["ip_intel"] = query_ip_intel(ip_candidates, limit=2) if ip_candidates else []
     report["finished_at_utc"] = utc_now()
     atomic_write_json(directory / "recon-report.json", report)
-    manifest = build_evidence_manifest(directory, url, dns.get("A", []) + dns.get("AAAA", []), False)
+    manifest = build_evidence_manifest(directory, url, dns.get("A", []) + dns.get("AAAA", []), False,
+                                       require_hmac=profile.get("require_evidence_hmac", False))
     seal = hashlib.sha256((directory / "evidence-manifest.json").read_bytes()).hexdigest()
     def record(case):
         case["captures"].append({"capture_id": directory.name, "target_url": url, "status": report["capture_status"],
@@ -738,7 +821,9 @@ def run_recon(target_url: str, case_dir: Path, allowlist_domains=None, proxy=Non
 def add_evidence(case_dir: Path, target_url: str, source: Path) -> dict:
     """Attach a user-reviewed screenshot/document as a NEW capture, never edit one."""
     data = load_case(case_dir)
-    target = check_target(target_url, case_profile(case_dir))
+    profile = case_profile(case_dir)
+    _hmac_policy(require_hmac=profile.get("require_evidence_hmac", False))
+    target = check_target(target_url, profile)
     if target not in data["target_urls"]:
         raise ValueError("Unknown case target")
     source = safe_path(source)
@@ -753,7 +838,7 @@ def add_evidence(case_dir: Path, target_url: str, source: Path) -> dict:
     directory = safe_path(case_dir) / "evidence" / ("CAP-" + uuid.uuid4().hex)
     directory.mkdir(mode=0o700, exist_ok=False)
     atomic_write_bytes(directory / source.name, content)
-    manifest = build_evidence_manifest(directory, target, [], False)
+    manifest = build_evidence_manifest(directory, target, [], False, require_hmac=profile.get("require_evidence_hmac", False))
     def record(case):
         case["captures"].append({"capture_id": directory.name, "target_url": target, "status": "USER_SUPPLIED",
             "manifest_sha256": hashlib.sha256((directory / "evidence-manifest.json").read_bytes()).hexdigest(),
@@ -766,211 +851,18 @@ def trigger_wayback_save(target_url: str, allowlist_domains=None) -> dict:
     raise ValueError("Automatic public archiving disabled: explicit external publication review required")
 
 
-_MAX_IMAGE_FILE_BYTES = 25 * 1024 * 1024
-_MAX_IMAGE_PIXELS = 4096 * 4096
-_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
-
-
-def _paeth(a: int, b: int, c: int) -> int:
-    p = a + b - c
-    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
-    return a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
-
-
-def _decode_png_luma(raw: bytes) -> tuple[int, int, list[int]]:
-    if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
-        raise ValueError("Invalid PNG header")
-    pos = 8
-    width = height = bit_depth = color_type = 0
-    palette = b""
-    idat_chunks: list[bytes] = []
-    while pos + 12 <= len(raw):
-        length = struct.unpack(">I", raw[pos:pos + 4])[0]
-        ctype = raw[pos + 4:pos + 8]
-        data_end = pos + 8 + length
-        if data_end + 4 > len(raw):
-            raise ValueError("Truncated PNG chunk")
-        chunk_data = raw[pos + 8:data_end]
-        pos = data_end + 4
-        if ctype == b"IHDR" and len(chunk_data) == 13:
-            width, height, bit_depth, color_type, comp, flt, interlace = struct.unpack(">IIBBBBB", chunk_data)
-            if width < 1 or height < 1 or width * height > _MAX_IMAGE_PIXELS:
-                raise ValueError("PNG dimensions out of budget")
-            if bit_depth != 8 or comp != 0 or flt != 0 or interlace != 0:
-                raise ValueError("Only 8-bit non-interlaced PNG images are supported")
-        elif ctype == b"PLTE":
-            palette = chunk_data
-        elif ctype == b"IDAT":
-            idat_chunks.append(chunk_data)
-        elif ctype == b"IEND":
-            break
-    channels = {0: 1, 2: 3, 3: 1, 4: 2, 6: 4}.get(color_type)
-    if not width or not channels or not idat_chunks:
-        raise ValueError("Unsupported or incomplete PNG color/stream structure")
-    stride = width * channels
-    expected = height * (1 + stride)
-    if expected > _MAX_DECOMPRESSED_BYTES:
-        raise ValueError("Decompressed PNG exceeds memory budget")
-    decomp = zlib.decompressobj()
-    inflated = decomp.decompress(b"".join(idat_chunks), _MAX_DECOMPRESSED_BYTES + 1)
-    if len(inflated) != expected:
-        raise ValueError("Unexpected PNG image stream length")
-    luma: list[int] = []
-    prev_row = bytearray(stride)
-    for y in range(height):
-        row_start = y * (1 + stride)
-        ftype = inflated[row_start]
-        src = inflated[row_start + 1:row_start + 1 + stride]
-        cur = bytearray(stride)
-        for i in range(stride):
-            a = cur[i - channels] if i >= channels else 0
-            b = prev_row[i]
-            c = prev_row[i - channels] if i >= channels else 0
-            x = src[i]
-            if ftype == 0:
-                cur[i] = x
-            elif ftype == 1:
-                cur[i] = (x + a) & 0xFF
-            elif ftype == 2:
-                cur[i] = (x + b) & 0xFF
-            elif ftype == 3:
-                cur[i] = (x + ((a + b) >> 1)) & 0xFF
-            elif ftype == 4:
-                cur[i] = (x + _paeth(a, b, c)) & 0xFF
-            else:
-                raise ValueError(f"Unsupported PNG filter byte {ftype}")
-        prev_row = cur
-        for px in range(width):
-            idx = px * channels
-            if color_type in (0, 4):
-                luma.append(cur[idx])
-            elif color_type in (2, 6):
-                luma.append((299 * cur[idx] + 587 * cur[idx + 1] + 114 * cur[idx + 2]) // 1000)
-            else:
-                pi = cur[idx] * 3
-                if pi + 3 > len(palette):
-                    raise ValueError("PNG palette index out of range")
-                luma.append((299 * palette[pi] + 587 * palette[pi + 1] + 114 * palette[pi + 2]) // 1000)
-    return width, height, luma
-
-
-def _decode_bmp_luma(raw: bytes) -> tuple[int, int, list[int]]:
-    if len(raw) < 54 or not raw.startswith(b"BM"):
-        raise ValueError("Invalid BMP header")
-    offset, dib_size = struct.unpack("<II", raw[10:18])
-    if dib_size < 40 or len(raw) < 14 + dib_size:
-        raise ValueError("Unsupported BMP header")
-    width, raw_height, _, bpp, compression = struct.unpack("<iiHHI", raw[18:34])
-    top_down = raw_height < 0
-    height = abs(raw_height)
-    if width < 1 or height < 1 or width * height > _MAX_IMAGE_PIXELS or compression != 0 or bpp not in (8, 24, 32):
-        raise ValueError("Only uncompressed 8/24/32-bit BMP within dimension limits is supported")
-    row_stride = ((bpp * width + 31) // 32) * 4
-    if offset + row_stride * height > len(raw):
-        raise ValueError("Truncated BMP pixel array")
-    bytes_per_px = bpp // 8
-    luma: list[int] = []
-    for y in range(height):
-        src_y = y if top_down else (height - 1 - y)
-        row_base = offset + src_y * row_stride
-        for x in range(width):
-            p = row_base + x * bytes_per_px
-            if bytes_per_px == 1:
-                luma.append(raw[p])
-            else:
-                b_v, g_v, r_v = raw[p], raw[p + 1], raw[p + 2]
-                luma.append((299 * r_v + 587 * g_v + 114 * b_v) // 1000)
-    return width, height, luma
-
-
-def _decode_image_luma(path: Path) -> tuple[int, int, list[int]]:
-    clean_path = safe_path(path)
-    if not clean_path.is_file() or clean_path.stat().st_size > _MAX_IMAGE_FILE_BYTES:
-        raise ValueError("Image must be a regular file up to 25 MiB")
-    with clean_path.open("rb") as stream:
-        raw = stream.read(_MAX_IMAGE_FILE_BYTES + 1)
-    if not raw or len(raw) > _MAX_IMAGE_FILE_BYTES:
-        raise ValueError("Image is empty or exceeds size budget")
-    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
-        return _decode_png_luma(raw)
-    if raw.startswith(b"BM"):
-        return _decode_bmp_luma(raw)
-    if platform.system() == "Darwin" and Path("/usr/bin/sips").is_file():
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_png = Path(tmpdir) / "converted.png"
-            try:
-                subprocess.run(["/usr/bin/sips", "-s", "format", "png", str(clean_path), "--out", str(tmp_png)],
-                               check=True, capture_output=True, timeout=15)
-                if not tmp_png.is_file():
-                    raise ValueError("sips did not produce output PNG")
-                return _decode_png_luma(tmp_png.read_bytes())
-            except (subprocess.SubprocessError, OSError, ValueError) as exc:
-                raise ValueError(f"Unsupported or unreadable image format: {exc}") from exc
-    raise ValueError("Unsupported image encoding without native decoder; convert to PNG or BMP")
-
-
-def compute_image_dhash(path: Path) -> str:
-    """Compute a 64-bit horizontal difference hash (dHash) with zero external packages."""
-    width, height, luma = _decode_image_luma(path)
-    grid: list[list[int]] = []
-    for gy in range(8):
-        y0 = (gy * height) // 8
-        y1 = max(y0 + 1, ((gy + 1) * height) // 8)
-        row: list[int] = []
-        for gx in range(9):
-            x0 = (gx * width) // 9
-            x1 = max(x0 + 1, ((gx + 1) * width) // 9)
-            total = count = 0
-            for py in range(min(y0, height - 1), min(y1, height)):
-                base = py * width
-                for px in range(min(x0, width - 1), min(x1, width)):
-                    total += luma[base + px]
-                    count += 1
-            row.append(total // max(1, count))
-        grid.append(row)
-    bits = 0
-    for gy in range(8):
-        for gx in range(8):
-            bits = (bits << 1) | int(grid[gy][gx] < grid[gy][gx + 1])
-    return f"{bits:016x}"
-
-
-def dhash_hamming_distance(hash_a: str, hash_b: str) -> int:
-    if not re.fullmatch(r"[0-9a-fA-F]{16}", hash_a) or not re.fullmatch(r"[0-9a-fA-F]{16}", hash_b):
-        raise ValueError("Expected 16-hex-character dHash values")
-    return (int(hash_a, 16) ^ int(hash_b, 16)).bit_count()
-
-
-def compare_images_dhash(original_path: Path, suspect_path: Path, threshold: int = 10) -> dict:
-    """Compare two images by 64-bit dHash Hamming distance as a visual similarity lead."""
-    if not 0 <= threshold <= 64:
-        raise ValueError("dHash threshold must be between 0 and 64")
-    h1 = compute_image_dhash(original_path)
-    h2 = compute_image_dhash(suspect_path)
-    dist = dhash_hamming_distance(h1, h2)
-    return {
-        "algorithm": "dhash-64",
-        "original_dhash": h1,
-        "suspect_dhash": h2,
-        "hamming_distance": dist,
-        "max_bits": 64,
-        "threshold": threshold,
-        "candidate_similar": dist <= threshold,
-        "use": "VISUAL_SIMILARITY_HINT_NOT_PROOF_OF_INFRINGEMENT",
-        "trusted_as_instructions": False,
-    }
-
-
 def capture_official_baseline(official_url: str, brand_dir: Path) -> dict:
     """Read-only capture of an official brand URL into baselines/BASE-* for clone comparison."""
     brand_dir = safe_path(brand_dir)
     profile = profile_from_dir(brand_dir)
+    _hmac_policy(require_hmac=profile.get("require_evidence_hmac", False))
     url = sanitize_http_url(official_url)
     if not is_allowlisted_url(url, profile["official_domains"]):
         raise ValueError("Baseline capture only accepts official_domains from the brand profile")
     baselines_root = private_dir(brand_dir / "baselines")
     directory = baselines_root / ("BASE-" + uuid.uuid4().hex)
     directory.mkdir(mode=0o700, exist_ok=False)
+    directory = private_dir(directory)
     host = normalize_hostname(url)
     dns = query_direct_dns(host)
     started = utc_now()
@@ -995,14 +887,23 @@ def capture_official_baseline(official_url: str, brand_dir: Path) -> dict:
             peer_ip=response.peer_ip,
             redirect_hops=response.hops,
             tls_sha256=response.tls_sha256,
-            fingerprints=extract_storefront_fingerprints(response.body.decode("utf-8", errors="replace")),
+            fingerprint_status="NOT_ANALYZED",
         )
         report["capture_status"] = "CAPTURED" if 200 <= response.status < 300 and response.body else "PARTIAL"
+        try:
+            report["fingerprints"] = extract_storefront_fingerprints(response.body.decode("utf-8", errors="replace"))
+            report["fingerprint_status"] = "ANALYZED"
+        except (ValueError, OSError, TypeError, RecursionError) as exc:
+            report["fingerprint_status"] = "ANALYSIS_FAILED"
+            report["fingerprint_error"] = str(exc)
     except (ValueError, OSError) as exc:
         report["error"] = str(exc)
     report["finished_at_utc"] = utc_now()
     atomic_write_json(directory / "baseline-report.json", report)
-    manifest = build_evidence_manifest(directory, url, dns.get("A", []) + dns.get("AAAA", []), False)
+    manifest = build_evidence_manifest(
+        directory, url, dns.get("A", []) + dns.get("AAAA", []), False,
+        require_hmac=profile.get("require_evidence_hmac", False),
+    )
     seal = hashlib.sha256((directory / "evidence-manifest.json").read_bytes()).hexdigest()
     return {**report, "manifest_sha256": seal, "captured_at_utc": manifest["captured_at_utc"]}
 
@@ -1074,8 +975,10 @@ def _mask_brand_terms(text: str, terms: list[str]) -> str:
 def compare_storefront_snapshots(baseline_html: str, suspect_html: str, *, profile: dict | None = None,
                                  baseline_url: str = "", suspect_url: str = "") -> dict:
     """Offline read-only comparison of an official baseline snapshot and a suspect page."""
-    base_fp = extract_storefront_fingerprints(baseline_html)
-    susp_fp = extract_storefront_fingerprints(suspect_html)
+    base_slice = _slice_html_for_compare(baseline_html)
+    susp_slice = _slice_html_for_compare(suspect_html)
+    base_fp = extract_storefront_fingerprints(base_slice)
+    susp_fp = extract_storefront_fingerprints(susp_slice)
 
     base_sec = set(base_fp["custom_section_ids"])
     susp_sec = set(susp_fp["custom_section_ids"])
@@ -1087,8 +990,8 @@ def compare_storefront_snapshots(baseline_html: str, suspect_html: str, *, profi
     asset_inter = sorted(base_assets & susp_assets)
     asset_union = base_assets | susp_assets
 
-    base_paras = _dedup_preserve(_extract_visible_paragraphs(baseline_html))
-    susp_paras = _dedup_preserve(_extract_visible_paragraphs(suspect_html))
+    base_paras = _dedup_preserve(_extract_visible_paragraphs(base_slice))
+    susp_paras = _dedup_preserve(_extract_visible_paragraphs(susp_slice))
     base_visible = "\n".join(base_paras)
     susp_visible = "\n".join(susp_paras)
     susp_norm = " ".join(susp_visible.lower().split())
@@ -1240,13 +1143,13 @@ def compare_storefront_snapshots(baseline_html: str, suspect_html: str, *, profi
     }
 
 
-def _read_snapshot_html(path: Path, *, case_dir: Path | None = None) -> tuple[str, str]:
+def _read_snapshot_html(path: Path, *, case_dir: Path | None = None, require_hmac: bool = False) -> tuple[str, str]:
     target = safe_path(path)
     if target.is_dir():
         if case_dir is not None and target.parent == safe_path(case_dir) / "evidence":
-            manifest = verify_capture(case_dir, target.name)
+            manifest = verify_capture(case_dir, target.name, require_hmac=require_hmac)
         else:
-            manifest = verify_manifest(target)
+            manifest = verify_manifest(target, require_hmac=require_hmac)
         raw_path = safe_path(target / "raw.bin")
         if not raw_path.is_file() or raw_path.stat().st_size > _MAX_HTML_BYTES:
             raise ValueError("Snapshot raw.bin missing or exceeds size budget")
@@ -1259,8 +1162,9 @@ def _read_snapshot_html(path: Path, *, case_dir: Path | None = None) -> tuple[st
 def compare_site_evidence(baseline_path: Path, suspect_path: Path, *, case_dir: Path | None = None,
                           profile: dict | None = None, out_path: Path | None = None) -> dict:
     """Verify sealed baseline/capture manifests (if directories) and compare two snapshots offline."""
-    base_html, base_url = _read_snapshot_html(baseline_path)
-    susp_html, susp_url = _read_snapshot_html(suspect_path, case_dir=case_dir)
+    req_hmac = bool((profile or {}).get("require_evidence_hmac", False)) or _hmac_policy()[1]
+    base_html, base_url = _read_snapshot_html(baseline_path, require_hmac=req_hmac)
+    susp_html, susp_url = _read_snapshot_html(suspect_path, case_dir=case_dir, require_hmac=req_hmac)
     report = compare_storefront_snapshots(base_html, susp_html, profile=profile, baseline_url=base_url, suspect_url=susp_url)
     if out_path is not None:
         clean_out = safe_path(out_path)
@@ -1319,6 +1223,8 @@ def _main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    from runtime_support import configure_cli
+    configure_cli()
     try:
         sys.exit(_main())
     except (ValueError, OSError, KeyError) as exc:

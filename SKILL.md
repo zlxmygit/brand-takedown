@@ -10,8 +10,12 @@ description: >-
 
 # Brand Takedown — reviewed evidence and notice workflow
 
-Resolve `<SKILL_DIR>` to this file's directory. Require Python 3.11+ on Linux/macOS,
-a private local filesystem, and `python3 <SKILL_DIR>/scripts/doctor.py` success.
+Resolve `<SKILL_DIR>` to this file's directory. Support macOS, Windows and Linux
+with Python 3.11+ and a private local filesystem. Select the actual interpreter
+(`python3` on POSIX; `py -3` or the installed Python executable on Windows).
+On Windows install `requirements.txt` for IANA timezone data, then run `doctor.py`.
+Adapt shell examples to PowerShell on Windows; use argument arrays, not bash wrappers.
+Read [platforms.md](./references/platforms.md) for setup and native command examples.
 Read [host-contract.md](./references/host-contract.md) before using external tools.
 
 ## Non-negotiable boundaries
@@ -80,7 +84,9 @@ hosting leads (`HOSTING_HINT_NOT_PROOF_OF_ATTRIBUTION`), never attribution proof
 `CAPTURED` means bytes were obtained, not that the allegation is proven.
 `FAILED`/`PARTIAL` captures cannot support packet claims. A modified/missing file or
 manifest is an integrity error; `refresh-manifest` verifies and never re-signs it.
-When `BRAND_TAKEDOWN_HMAC_KEY` is set, new captures include a local `HMAC-SHA256`
+Set profile `require_evidence_hmac: true` or `BRAND_TAKEDOWN_REQUIRE_HMAC=1` to require
+HMAC throughout capture, packet approval, export and receipt recording. Supply the key
+through the runtime environment. When `BRAND_TAKEDOWN_HMAC_KEY` is set, new captures include a local `HMAC-SHA256`
 manifest signature and `refresh-manifest --require-hmac` enforces verification
 (local integrity check only, not an external trusted timestamp authority). Use
 `compare-images` for zero-dependency 64-bit `dHash` visual similarity leads
@@ -125,6 +131,10 @@ Only after actual user-authorized transmission, record `case_manager.py submit`
 with the approved packet ID, actual sent time and provider/mail receipt reference.
 A prepared draft is not SUBMITTED, and a planned escalation does not reset a clock.
 
+For subsequent transmissions, bind `submission_kind` to INITIAL, SUPPLEMENT or
+ESCALATION. Supplements require NEED_MORE_INFO and retain the current tier/ticket.
+Optional fingerprint analysis failures do not invalidate a successfully saved capture.
+
 ## 4. Feedback, liveness and legal review
 
 Use [check_liveness.py](./scripts/check_liveness.py) (optionally with `--check-rdap`
@@ -140,6 +150,14 @@ and provider receipt times when known. A human reviewer must explicitly resolve 
 legal task with a documented disposition. Do not treat address doubts as proven
 perjury or use another channel as a guaranteed procedural bypass.
 
+An open counter-notice pauses normal operations on its channel, including preparation,
+approval, export and receipts. A COUNTER_NOTICE_RESPONSE requires the open task ID,
+matching source reference and reviewed response text. Resolve every open task on that
+channel before resuming. Old packets must be regenerated after legal review changes.
+Use `review-liveness` with sealed evidence and a named reviewer to record DOWN/ACTIVE.
+Network observations never clear a reviewed-down state or an unreviewed recovery alert.
+See [followup-workflows.md](./references/followup-workflows.md) for these operations.
+
 ## 5. Radar and regulatory matters
 
 [ct_radar.py](./scripts/ct_radar.py) returns pending candidates until a named reviewer
@@ -149,6 +167,10 @@ Query failures are explicit; a CT name or live DNS lead is neither a new registr
 nor proof of wrongdoing. Confirm the facts before creating a case.
 Read [customs-and-safety.md](./references/customs-and-safety.md) before a regulatory
 filing. Use `REGULATORY_FILING`, never commercial SLA threats against regulators.
+
+Archive reviewed radar entries with `--archive-reviewed`; use `--restore-domain`
+only for an explicit new review. Keep the SQLite archive with the brand backup.
+Public suffix updates are pinned and verified; see [maintenance.md](./references/maintenance.md).
 
 ## Completion criteria
 
