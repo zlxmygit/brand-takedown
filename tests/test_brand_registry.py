@@ -100,3 +100,40 @@ class TestBrandRegistry(Fixture):
         self.assertTrue(br.validate_profile(bad_email))
         missing_addr = copy.deepcopy(p); missing_addr["public_filing_agent"].pop("entity_address")
         self.assertTrue(br.validate_profile(missing_addr))
+
+    def test_trade_dress_and_catalog_signatures_validation(self):
+        cert = self.root / "td-cert.pdf"
+        cert.write_bytes(b"%PDF-1.4 synthetic")
+        p = copy.deepcopy(self.profile)
+        p["trade_dress"] = [
+            {
+                "jurisdiction": "US",
+                "status": "unregistered",
+                "elements_summary": "Distinctive red-black mottled frame card layout and brush CTA styling",
+                "non_functionality_note": "Arbitrary decorative layout elements",
+                "secondary_meaning_evidence": "Catalog advertising history",
+            },
+            {
+                "jurisdiction": "US",
+                "status": "registered",
+                "reg_number": "US-TD-999999",
+                "cert_file_path": str(cert),
+                "elements_summary": "Registered packaging and storefront trade dress",
+            },
+        ]
+        p["product_catalog_signatures"] = {
+            "model_codes": ["EX 10", "EX 10 Pro", "ex-10"],
+            "naming_pattern_note": "EX <series> and EX <series> Pro",
+            "unique_copy_markers": ["7-14 bussiness days", "Spark the Example Charge"],
+            "official_contact_phones": ["+1 (800) 555-0199"],
+            "custom_section_prefixes": ["ex--main", "ex_product_list"],
+        }
+        self.assertEqual(br.validate_profile(p), [])
+
+        missing_reg = copy.deepcopy(p)
+        missing_reg["trade_dress"][1].pop("reg_number")
+        self.assertTrue(br.validate_profile(missing_reg))
+
+        bad_sig = copy.deepcopy(p)
+        bad_sig["product_catalog_signatures"]["unknown_field"] = "nope"
+        self.assertTrue(br.validate_profile(bad_sig))

@@ -161,3 +161,19 @@ class TestCLI(Fixture):
             "--require-hmac", extra_env={"BRAND_TAKEDOWN_HMAC_KEY": "cli-test-secret"})
         self.assertTrue(verified["verified"])
         self.assertEqual(verified["captures"][0]["hmac_algorithm"], "HMAC-SHA256")
+
+    def test_cli_compare_sites_and_rejects_repo_output(self):
+        base_html = self.root / "base.html"
+        susp_html = self.root / "susp.html"
+        base_html.write_text("<html><body><div id='shopify-section-template--1__ex_hero_Aa11Bb'></div><p>Unique brand paragraph copied verbatim for test verification across sites.</p></body></html>", encoding="utf-8")
+        susp_html.write_text("<html><body><div id='shopify-section-template--2__ex_hero_Cc22Dd'></div><p>Unique brand paragraph copied verbatim for test verification across sites.</p></body></html>", encoding="utf-8")
+        out_json = self.root / "compare.json"
+        res = self.cli("recon_target.py", "compare-sites", "--slug", "example-brand", "--case-dir", self.case,
+            "--baseline", base_html, "--suspect", susp_html, "--out", out_json)
+        self.assertEqual(res["use"], "CLONE_COMPARISON_HINT_NOT_PROOF_OF_INFRINGEMENT")
+        self.assertIn("ex_hero", res["structural_overlap"]["shared_section_ids"])
+        self.assertTrue(out_json.is_file())
+
+        bad = self.cli("recon_target.py", "compare-sites", "--slug", "example-brand", "--case-dir", self.case,
+            "--baseline", base_html, "--suspect", susp_html, "--out", ROOT / "leak.json", expected=2)
+        self.assertIn("error", bad)

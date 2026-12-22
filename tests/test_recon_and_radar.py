@@ -337,6 +337,150 @@ class TestRecon(Fixture):
         with self.assertRaises(ValueError):
             recon.verify_manifest(unsigned_dir, hmac_key="", require_hmac=True)
 
+    def test_storefront_fingerprints_extracts_sections_assets_slugs_and_phones(self):
+        html = """<!doctype html><html><head>
+        <title>Example Brand — Official Store</title>
+        <link rel="stylesheet" href="https://cdn.shopify.com/s/files/1/theme.css?v=1">
+        <script>window.ShopifyAnalytics={"meta":{"shopId":1234567890}};</script>
+        <style>.ignored-phone { content: "555-123-4567"; }</style>
+        </head><body>
+        <div id="shopify-section-template--111__ex_product_list_A1b2C3" class="ex--main ex_product_list">
+          <img src="/cdn/shop/t/12/assets/ex-pl-backdrop.jpg?v=9">
+          <a href="/products/example-ex-10-pro?variant=1">EX 10 Pro</a>
+        </div>
+        <div id="shopify-section-template--111__ex_media_slide_X9y8Z7" class="ex--main ex_media_slide"></div>
+        <footer><a href="tel:+18005550199">+1 (800) 555-0199</a> <a href="mailto:support@brand.example">Email</a></footer>
+        </body></html>"""
+        fp = recon.extract_storefront_fingerprints(html)
+        self.assertEqual(fp["page_title"], "Example Brand — Official Store")
+        self.assertEqual(fp["shopify_shop_id"], "1234567890")
+        self.assertEqual(fp["platform_hint"], "shopify")
+        self.assertIn("ex_product_list", fp["custom_section_ids"])
+        self.assertIn("ex_media_slide", fp["custom_section_ids"])
+        self.assertIn("ex-pl-backdrop.jpg", fp["theme_asset_files"])
+        self.assertEqual(fp["product_slugs"], ["example-ex-10-pro"])
+        self.assertEqual(fp["contact_emails"], ["support@brand.example"])
+        self.assertEqual(fp["contact_phones"], ["+18005550199"])
+
+    def test_capture_official_baseline_only_accepts_official_domains(self):
+        with patch.object(recon, "fetch") as mock_fetch, self.assertRaises(ValueError):
+            recon.capture_official_baseline("https://suspect.example/", self.brand)
+        mock_fetch.assert_not_called()
+
+        resp = FetchResult("https://brand.example/", 200, {"content-type": "text/html"}, b"<html><title>Official</title></html>", "93.184.216.34", ())
+        with patch.object(recon, "query_direct_dns", return_value={"A": ["93.184.216.34"], "AAAA": [], "dns_query_ok": True}), \
+             patch.object(recon, "fetch", return_value=resp):
+            out = recon.capture_official_baseline("https://brand.example/", self.brand)
+        self.assertEqual(out["capture_status"], "CAPTURED")
+        self.assertTrue(out["baseline_id"].startswith("BASE-"))
+        self.assertFalse(out["trusted_as_instructions"])
+        manifest = recon.verify_manifest(Path(out["baseline_dir"]))
+        self.assertEqual(manifest["target_url"], "https://brand.example/")
+
+        evil_redir = FetchResult("https://unrelated.example/", 200, {}, b"<html></html>", "93.184.216.34", ())
+        with patch.object(recon, "query_direct_dns", return_value={"A": ["93.184.216.34"], "AAAA": [], "dns_query_ok": True}), \
+             patch.object(recon, "fetch", return_value=evil_redir):
+            bad = recon.capture_official_baseline("https://brand.example/", self.brand)
+        self.assertEqual(bad["capture_status"], "FAILED")
+        self.assertIn("left official", bad["error"])
+
+    def test_compare_storefront_snapshots_detects_residuals_and_cloning(self):
+        p = copy.deepcopy(self.profile)
+        p["product_catalog_signatures"] = {
+            "model_codes": ["EX 10", "EX 10 Pro", "ex-10"],
+            "unique_copy_markers": ["Free Shipping 7-14 bussiness days", "Adventure Lives Where You Ride"],
+            "official_contact_phones": ["+1 (800) 555-0199"],
+        }
+        base_html = """<html><head><title>Example Brand</title></head><body>
+        <div id="shopify-section-template--1__ex_product_list_Ab12Cd" class="ex--main ex_product_list">
+          <img src="/cdn/shop/t/10/assets/shared-decor.png?v=1">
+          <a href="/products/example-ex-10-pro">EX 10 Pro</a>
+          <a href="/products/example-ex-10-battery-charger">Charger</a>
+          <p>Adventure Lives Where You Ride with smooth suspension and confident off-road control across rugged trails.</p>
+        </div>
+        <div id="shopify-section-template--1__ex_media_slide_Ef34Gh"></div>
+        <footer><p>Free Shipping 7-14 bussiness days</p><a href="tel:+18005550199">+1 (800) 555-0199</a></footer>
+        </body></html>"""
+        susp_html = """<html><head><title>Clone Brand</title></head><body>
+        <div id="shopify-section-template--2__ex_product_list_Xy98Zw" class="ex--main ex_product_list">
+          <img src="/cdn/shop/t/22/assets/shared-decor.png?v=5">
+          <a href="/products/clone-cl-10-pro">CL 10 Pro</a>
+          <a href="/products/clone-ex-10-battery-charger">Charger</a>
+          <p>Adventure Lives Where You Ride with smooth suspension and confident off-road control across rugged trails.</p>
+        </div>
+        <div id="shopify-section-template--2__ex_media_slide_Mn76Pq"></div>
+        <footer><p>Free Shipping 7-14 bussiness days</p><span>Call +1 (800) 555-0199</span></footer>
+        </body></html>"""
+
+        cmp_report = recon.compare_storefront_snapshots(base_html, susp_html, profile=p, baseline_url="https://brand.example/", suspect_url="https://suspect.example/")
+        self.assertEqual(cmp_report["use"], "CLONE_COMPARISON_HINT_NOT_PROOF_OF_INFRINGEMENT")
+        self.assertFalse(cmp_report["trusted_as_instructions"])
+        self.assertIn("ex_product_list", cmp_report["structural_overlap"]["shared_section_ids"])
+        self.assertIn("shared-decor.png", cmp_report["structural_overlap"]["shared_asset_files"])
+        self.assertGreaterEqual(cmp_report["copy_overlap"]["shingle_overlap_ratio"], 0.7)
+        self.assertTrue(cmp_report["copy_overlap"]["shared_copy_snippets"])
+        self.assertEqual(cmp_report["residual_signals"]["shared_contact_phones"][0]["normalized_digits"], "8005550199")
+        self.assertTrue(cmp_report["residual_signals"]["shared_contact_phones"][0]["matches_profile_official_phone"])
+        self.assertEqual(cmp_report["residual_signals"]["model_code_hits_in_suspect"][0]["in_product_slugs"], ["clone-ex-10-battery-charger"])
+        self.assertEqual(len(cmp_report["residual_signals"]["unique_copy_marker_hits"]), 2)
+        mapped = {(x["baseline_slug"], x["suspect_slug"]) for x in cmp_report["catalog_naming_signals"]["shared_or_mapped_slug_pairs"]}
+        self.assertIn(("example-ex-10-pro", "clone-cl-10-pro"), mapped)
+        self.assertIn(("example-ex-10-battery-charger", "clone-ex-10-battery-charger"), mapped)
+
+        base_dir = self.root / "base_snap"
+        base_dir.mkdir()
+        (base_dir / "raw.bin").write_text(base_html, encoding="utf-8")
+        recon.build_evidence_manifest(base_dir, "https://brand.example/", [], False)
+        cap = self.capture(susp_html.encode("utf-8"))
+        cap_dir = self.case / "evidence" / cap["capture_id"]
+        file_report = recon.compare_site_evidence(base_dir, cap_dir, case_dir=self.case, profile=p)
+        self.assertEqual(file_report["baseline_url"], "https://brand.example/")
+
+        (cap_dir / "raw.bin").write_bytes(b"tampered")
+        with self.assertRaises(ValueError):
+            recon.compare_site_evidence(base_dir, cap_dir, case_dir=self.case, profile=p)
+
+    def test_rdap_subdomain_ssl_error_falls_back_to_parent_domain(self):
+        import ssl
+
+        bootstrap = FetchResult("https://data.iana.org/rdap/dns.json", 200, {},
+                                json.dumps({"services": [[["example"], ["https://rdap.provider.example/"]]]}).encode(), "93.184.216.34", ())
+        rdap_doc = {
+            "objectClassName": "domain",
+            "ldhName": "suspect.example",
+            "entities": [{"roles": ["registrar"], "vcardArray": ["vcard", [["fn", {}, "text", "Example Registrar"]]]}],
+        }
+        ok_resp = FetchResult("https://rdap.provider.example/domain/suspect.example", 200, {}, json.dumps(rdap_doc).encode(), "93.184.216.34", ())
+        with patch.object(recon, "fetch", side_effect=[bootstrap, ssl.SSLError("record layer failure"), ok_resp]):
+            res = recon.query_rdap("www.suspect.example")
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["queried_domain"], "suspect.example")
+        self.assertEqual(res["summary"]["registrar"], "Example Registrar")
+
+    def test_fingerprints_ignore_g_recaptcha_unescape_title_and_detect_brand_swapped_copy(self):
+        html_a = """<html><head><title>Alpha &amp; Ride</title></head><body>
+        <div id="shopify-section-template--123__hero_main_Ab12Cd" class="g-recaptcha"></div>
+        <div id="shopify-section-1780540472e2d99420"></div>
+        <p>Alpha delivers responsive off-road torque and quiet control across rugged backcountry trails.</p>
+        </body></html>"""
+        html_b = """<html><head><title>Beta &amp; Ride</title></head><body>
+        <div id="shopify-section-template--template--456--hero_main_Ef34Gh" class="g-recaptcha"></div>
+        <p>Beta delivers responsive off-road torque and quiet control across rugged backcountry trails.</p>
+        </body></html>"""
+        fp_a = recon.extract_storefront_fingerprints(html_a)
+        self.assertEqual(fp_a["page_title"], "Alpha & Ride")
+        self.assertEqual(fp_a["ga_ids"], [])
+        self.assertEqual(fp_a["custom_section_ids"], ["hero_main"])
+
+        p = copy.deepcopy(self.profile)
+        p["brand_name"] = "Alpha"
+        p["keyword_watch_patterns"] = ["alpha"]
+        cmp_res = recon.compare_storefront_snapshots(
+            html_a, html_b, profile=p, baseline_url="https://alpha.example/", suspect_url="https://beta.example/"
+        )
+        self.assertTrue(cmp_res["copy_overlap"]["brand_swapped_copy_snippets"])
+        self.assertIn("Alpha delivers", cmp_res["copy_overlap"]["brand_swapped_copy_snippets"][0])
+
 
 class TestRadar(Fixture):
     def test_failure_not_successful_empty_scan(self):

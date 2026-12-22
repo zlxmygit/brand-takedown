@@ -110,3 +110,10 @@ class TestCaseManager(Fixture):
     def test_corrupt_case_is_visible_not_silent(self):
         (self.case / "case.json").write_text("{")
         self.assertEqual(cm.scan_due_escalations(self.brand)[0]["kind"], "CASE_ERROR")
+
+    def test_trade_dress_clone_type_and_merge(self):
+        td_case, data = cm.create_case(self.brand, "https://clone-td.example/", ["TRADE_DRESS_CLONE"])
+        self.assertEqual(data["infringement_types"], ["TRADE_DRESS_CLONE"])
+        same, merged = cm.create_case(self.brand, "https://clone-td.example/products/item", ["COPYRIGHT_CLONE"])
+        self.assertEqual(same, td_case)
+        self.assertEqual(merged["infringement_types"], ["COPYRIGHT_CLONE", "TRADE_DRESS_CLONE"])

@@ -170,3 +170,56 @@ class TestPackets(Fixture):
         self.req["use_public_filing_agent"] = True
         with self.assertRaises(ValueError):
             self.prepare()
+
+    def test_trade_dress_unregistered_and_dmca_isolation(self):
+        p = copy.deepcopy(self.profile)
+        p["trade_dress"] = [{
+            "jurisdiction": "US",
+            "status": "unregistered",
+            "elements_summary": "Distinctive storefront visual layout and graphic motif",
+        }]
+        br.register_brand("example-brand", self.brand, p, self.registry)
+
+        dmca_req = copy.deepcopy(self.req)
+        dmca_req["claims"][0]["kind"] = "TRADE_DRESS"
+        with self.assertRaises(ValueError):
+            packets.prepare_packet(self.case, dmca_req)
+
+        td_req = copy.deepcopy(self.req)
+        td_req["route"] = "TRADEMARK_NOTICE"
+        td_req["claims"][0]["kind"] = "TRADE_DRESS"
+        td_req["claims"][0]["legal_basis"] = "15 U.S.C. 1125(a)"
+        draft = packets.prepare_packet(self.case, td_req)
+        directory = Path(draft["packet_dir"])
+        body = (directory / "notice.txt").read_text()
+        packet = json.loads((directory / "packet.json").read_text())
+        self.assertTrue(packet["contains_unregistered_trade_dress"])
+        self.assertIn("non-functionality and secondary meaning", body)
+
+    def test_trade_dress_registered_requires_cert_and_rejects_pending(self):
+        cert = self.root / "td-reg.pdf"
+        cert.write_bytes(b"%PDF-1.4 synthetic cert")
+        p = copy.deepcopy(self.profile)
+        p["trade_dress"] = [
+            {"jurisdiction": "US", "status": "registered", "reg_number": "US-TD-1", "elements_summary": "Registered look"},
+            {"jurisdiction": "US", "status": "pending", "reg_number": "APP-1", "elements_summary": "Pending look"},
+        ]
+        br.register_brand("example-brand", self.brand, p, self.registry)
+        td_req = copy.deepcopy(self.req)
+        td_req["route"] = "TRADEMARK_NOTICE"
+        td_req["claims"][0]["kind"] = "TRADE_DRESS"
+        td_req["claims"][0]["legal_basis"] = "15 U.S.C. 1114"
+        with self.assertRaises(ValueError):
+            packets.prepare_packet(self.case, td_req)
+
+        td_req["claims"][0]["right_index"] = 1
+        with self.assertRaises(ValueError):
+            packets.prepare_packet(self.case, td_req)
+
+        p["trade_dress"][0]["cert_file_path"] = str(cert)
+        br.register_brand("example-brand", self.brand, p, self.registry)
+        td_req["claims"][0]["right_index"] = 0
+        draft = packets.prepare_packet(self.case, td_req)
+        packet = json.loads((Path(draft["packet_dir"]) / "packet.json").read_text())
+        self.assertFalse(packet["contains_unregistered_trade_dress"])
+        self.assertEqual(len(packet["attachments"]), 2)

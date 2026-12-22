@@ -4,6 +4,8 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
+import html as html_lib
+from html.parser import HTMLParser
 import ipaddress
 import json
 import os
@@ -15,11 +17,12 @@ import subprocess
 import sys
 import tempfile
 import uuid
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 import zlib
 
-from brand_registry import (COMMON_SECOND_LEVEL_PUBLIC_SUFFIXES, DEFAULT_REGISTRY_PATH, check_target, load_brand_profile,
-                            normalize_hostname, profile_allowlist, utc_now)
+from brand_registry import (COMMON_SECOND_LEVEL_PUBLIC_SUFFIXES, DEFAULT_REGISTRY_PATH, ROOT, check_target,
+                            is_allowlisted_url, load_brand_profile, normalize_hostname, profile_allowlist,
+                            profile_from_dir, sanitize_http_url, utc_now)
 from case_manager import assert_case_brand, case_profile, load_case, mutate_case
 from safe_http import fetch, resolve_addresses
 from storage import atomic_write_bytes, atomic_write_json, locked, private_dir, read_json, safe_path
@@ -28,6 +31,177 @@ _atomic_write_json = atomic_write_json
 _utc_now_iso = utc_now
 EXCLUDED_MANIFEST_FILES = {"evidence-manifest.json"}
 _EMAIL_RE = re.compile(r"\b([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,24})\b")
+_IGNORE_EMAIL_EXTS = (".png", ".jpg", ".jpeg", ".webp", ".svg", ".gif", ".css", ".js", ".woff", ".woff2")
+_GENERIC_CLASS_PREFIXES = {
+    "sm", "md", "lg", "xl", "xs", "2xl", "fa", "js", "wp", "wc", "btn", "col", "row",
+    "nav", "flex", "grid", "text", "bg", "border", "icon", "is", "has", "no", "on", "to", "px", "py", "mx", "my",
+}
+_BLOCK_TAGS = {
+    "address", "article", "aside", "blockquote", "br", "dd", "details", "div", "dl", "dt",
+    "figcaption", "figure", "footer", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hr",
+    "li", "main", "nav", "ol", "p", "pre", "section", "summary", "td", "th", "tr", "ul",
+}
+_SKIP_TEXT_TAGS = {"script", "style", "noscript", "svg", "template", "iframe"}
+_PHONE_TEXT_RE = re.compile(r"(?:(?:\+|00)\d{1,3}[\s.-]?)?(?:\(\d{2,4}\)[\s.-]?|\d{3}[\s.-])\d{3,4}[\s.-]\d{4}\b")
+_MAX_HTML_BYTES = 25 * 1024 * 1024
+
+
+class _VisibleTextExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_stack: list[str] = []
+        self._current: list[str] = []
+        self.paragraphs: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        t = tag.lower()
+        if t in _SKIP_TEXT_TAGS:
+            self._skip_stack.append(t)
+            return
+        if not self._skip_stack and t in _BLOCK_TAGS:
+            self._flush()
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in _SKIP_TEXT_TAGS:
+            for i in range(len(self._skip_stack) - 1, -1, -1):
+                if self._skip_stack[i] == t:
+                    del self._skip_stack[i:]
+                    break
+            return
+        if not self._skip_stack and t in _BLOCK_TAGS:
+            self._flush()
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip_stack and data:
+            self._current.append(data)
+
+    def _flush(self) -> None:
+        chunk = " ".join("".join(self._current).split())
+        self._current.clear()
+        if chunk:
+            self.paragraphs.append(chunk)
+
+    def finish(self) -> list[str]:
+        self.close()
+        self._flush()
+        return self.paragraphs
+
+
+def _extract_visible_paragraphs(html: str) -> list[str]:
+    parser = _VisibleTextExtractor()
+    parser.feed(html or "")
+    return parser.finish()
+
+
+def _normalize_phone_digits(raw: str) -> str:
+    digits = "".join(ch for ch in str(raw or "") if ch.isdigit())
+    if len(digits) == 11 and digits.startswith("1"):
+        digits = digits[1:]
+    return digits if 7 <= len(digits) <= 15 else ""
+
+
+def _canonical_section_name(raw_id: str) -> str:
+    val = str(raw_id or "").strip()
+    if val.startswith("shopify-section-"):
+        val = val[len("shopify-section-"):]
+    while val.startswith("template--"):
+        if "__" in val:
+            val = val.split("__", 1)[1]
+            break
+        m = re.match(r"^template--\d+--(.+)$", val)
+        if m:
+            val = m.group(1)
+            continue
+        val = val[len("template--"):]
+    if val.startswith("sections--") and "__" in val:
+        val = val.split("__", 1)[1]
+    val = re.sub(r"[-_][A-Za-z0-9]{5,8}$", "", val)
+    val = val.strip("-_")
+    if not val or re.fullmatch(r"[0-9a-f]{10,}", val, re.I):
+        return ""
+    return val
+
+
+def extract_storefront_fingerprints(html: str, headers_text: str = "") -> dict:
+    """Untrusted leads only: page text cannot establish ownership or infringement."""
+    combined = html + "\n" + headers_text
+    ci_patterns = {
+        "shopify_domains": r"\b[a-z0-9][a-z0-9-]*\.myshopify\.com\b",
+        "stripe_publishable_keys": r"\bpk_live_[0-9a-zA-Z]{16,}\b",
+        "paypal_client_ids": r"paypal\.com/sdk/js\?[^\"']*client-id=([A-Za-z0-9_-]{12,})",
+        "paypal_merchant_ids": r"merchant-id=([A-Z0-9]{8,24})",
+        "meta_pixel_ids": r"fbq\(\s*['\"]init['\"]\s*,\s*['\"](\d{10,20})['\"]",
+    }
+    result = {key: sorted(set(re.findall(pattern, combined, re.I))) for key, pattern in ci_patterns.items()}
+    result["ga_ids"] = sorted(set(re.findall(r"(?<![A-Za-z0-9-])(?:G-[A-Z0-9]{6,14}|UA-\d{4,12}-\d{1,4})\b", combined)))
+    result["platform_hint"] = "shopify" if result["shopify_domains"] or "cdn.shopify.com" in combined.lower() else "unknown"
+    result["confidence"] = "UNVERIFIED_PAGE_CONTROLLED_LEADS"
+    result["needs_checkout_probe"] = not any(result[k] for k in ("stripe_publishable_keys", "paypal_client_ids", "paypal_merchant_ids"))
+
+    title_match = re.search(r"<title[^>]*>(.*?)</title>", html, re.I | re.S)
+    page_title = " ".join(html_lib.unescape(title_match.group(1)).split()) if title_match else ""
+    result["page_title"] = page_title[:200]
+
+    shop_id_match = re.search(r"(?:\"?shopId\"?\s*:\s*\"?|Shopify\.shopId\s*=\s*\"?|data-shop-id=[\"'])(\d{6,20})", combined, re.I)
+    result["shopify_shop_id"] = shop_id_match.group(1) if shop_id_match else ""
+
+    sec_candidates: set[str] = set()
+    for m in re.findall(r"\bshopify-section-([A-Za-z0-9_-]{2,120})", html):
+        canon = _canonical_section_name(m)
+        if canon:
+            sec_candidates.add(canon)
+    for m in re.findall(r'data-section-type=["\']([A-Za-z0-9_-]{2,80})["\']', html, re.I):
+        canon = _canonical_section_name(m)
+        if canon:
+            sec_candidates.add(canon)
+    prefix_tokens: dict[str, set[str]] = {}
+    for attr_val in re.findall(r'(?:class|id)=["\']([^"\']{1,400})["\']', html, re.I):
+        for tok in attr_val.split():
+            m = re.match(r"^([a-z][a-z0-9]{1,10})(?:--|_)([a-z0-9][a-z0-9_-]{2,60})$", tok)
+            if m and m.group(1) not in _GENERIC_CLASS_PREFIXES and not m.group(1).startswith("shopify"):
+                prefix_tokens.setdefault(m.group(1), set()).add(tok)
+    for prefix, toks in prefix_tokens.items():
+        if len(toks) >= 2:
+            for tok in toks:
+                if any(k in tok for k in ("main", "product", "media", "text", "review", "slide", "grid", "param", "compare", "service", "subscribe", "accessory", "banner")):
+                    sec_candidates.add(tok)
+    result["custom_section_ids"] = sorted(sec_candidates)[:60]
+
+    asset_matches = re.findall(
+        r"(?:https?:)?//[^\s\"'<>)]+/(?:cdn/shop/t/\d+/assets|cdn/shop/files|assets|compiled_assets)/([A-Za-z0-9._-]{2,120}\.(?:css|js|png|jpe?g|webp|svg|gif|woff2?))"
+        r"|/(?:assets|compiled_assets)/([A-Za-z0-9._-]{2,120}\.(?:css|js|png|jpe?g|webp|svg|gif|woff2?))",
+        html,
+        re.I,
+    )
+    assets = sorted({(a or b).lower() for a, b in asset_matches if (a or b)})
+    result["theme_asset_files"] = assets[:80]
+
+    slugs = sorted({
+        s.lower() for s in re.findall(r"/products/([a-z0-9][a-z0-9_-]{1,120})(?:[/?#\"'<&\s]|$)", html, re.I)
+        if not s.lower().endswith((".js", ".css", ".json"))
+    })
+    result["product_slugs"] = slugs[:300]
+
+    visible_paragraphs = _extract_visible_paragraphs(html)
+    visible_text = "\n".join(visible_paragraphs)
+
+    raw_emails = _EMAIL_RE.findall(visible_text) + re.findall(r"mailto:([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,24})", html, re.I)
+    clean_emails = sorted({
+        em.lower() for em in raw_emails
+        if not em.lower().endswith(_IGNORE_EMAIL_EXTS)
+    })
+    result["contact_emails"] = clean_emails[:20]
+
+    phone_candidates = re.findall(r'href=["\']tel:([^"\']{7,40})["\']', html, re.I) + _PHONE_TEXT_RE.findall(visible_text)
+    phones_by_digits: dict[str, str] = {}
+    for raw_p in phone_candidates:
+        cleaned_p = " ".join(raw_p.split()).strip()
+        digits = _normalize_phone_digits(cleaned_p)
+        if digits and digits not in phones_by_digits:
+            phones_by_digits[digits] = cleaned_p
+    result["contact_phones"] = sorted(phones_by_digits.values())[:20]
+    return result
 
 
 def _dedup_preserve(items: list[str]) -> list[str]:
@@ -47,24 +221,6 @@ def _is_global_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) 
         or ip_obj in ipaddress.ip_network("64:ff9b::/96") or ip_obj in ipaddress.ip_network("64:ff9b:1::/48")
     )
     return bool(ip_obj.is_global and not ip_obj.is_multicast and not ip_obj.is_unspecified and not transition)
-
-
-def extract_storefront_fingerprints(html: str, headers_text: str = "") -> dict:
-    """Untrusted leads only: page text cannot establish ownership or infringement."""
-    combined = html + "\n" + headers_text
-    patterns = {
-        "shopify_domains": r"\b[a-z0-9][a-z0-9-]*\.myshopify\.com\b",
-        "stripe_publishable_keys": r"\bpk_live_[0-9a-zA-Z]{16,}\b",
-        "paypal_client_ids": r"paypal\.com/sdk/js\?[^\"']*client-id=([A-Za-z0-9_-]{12,})",
-        "paypal_merchant_ids": r"merchant-id=([A-Z0-9]{8,24})",
-        "ga_ids": r"\b(?:G-[A-Z0-9]{6,14}|UA-\d{4,12}-\d{1,4})\b",
-        "meta_pixel_ids": r"fbq\(\s*['\"]init['\"]\s*,\s*['\"](\d{10,20})['\"]",
-    }
-    result = {key: sorted(set(re.findall(pattern, combined, re.I))) for key, pattern in patterns.items()}
-    result["platform_hint"] = "shopify" if result["shopify_domains"] or "cdn.shopify.com" in combined.lower() else "unknown"
-    result["confidence"] = "UNVERIFIED_PAGE_CONTROLLED_LEADS"
-    result["needs_checkout_probe"] = not any(result[k] for k in ("stripe_publishable_keys", "paypal_client_ids", "paypal_merchant_ids"))
-    return result
 
 
 def query_direct_dns(host: str) -> dict:
@@ -288,7 +444,11 @@ def query_rdap(host: str) -> dict:
             except StopIteration:
                 last_error = f"No authoritative RDAP service for {candidate}"
                 continue
-            response = fetch(service.rstrip("/") + "/domain/" + quote(candidate, safe=""))
+            try:
+                response = fetch(service.rstrip("/") + "/domain/" + quote(candidate, safe=""))
+            except (ValueError, OSError) as exc:
+                last_error = f"RDAP transport error for {candidate}: {exc}"
+                continue
             if response.status != 200:
                 last_error = f"RDAP HTTP {response.status} for {candidate}"
                 continue
@@ -801,14 +961,326 @@ def compare_images_dhash(original_path: Path, suspect_path: Path, threshold: int
     }
 
 
+def capture_official_baseline(official_url: str, brand_dir: Path) -> dict:
+    """Read-only capture of an official brand URL into baselines/BASE-* for clone comparison."""
+    brand_dir = safe_path(brand_dir)
+    profile = profile_from_dir(brand_dir)
+    url = sanitize_http_url(official_url)
+    if not is_allowlisted_url(url, profile["official_domains"]):
+        raise ValueError("Baseline capture only accepts official_domains from the brand profile")
+    baselines_root = private_dir(brand_dir / "baselines")
+    directory = baselines_root / ("BASE-" + uuid.uuid4().hex)
+    directory.mkdir(mode=0o700, exist_ok=False)
+    host = normalize_hostname(url)
+    dns = query_direct_dns(host)
+    started = utc_now()
+    report = {
+        "baseline_id": directory.name,
+        "baseline_dir": str(directory),
+        "target_url": url,
+        "started_at_utc": started,
+        "dns": dns,
+        "capture_status": "FAILED",
+        "trusted_as_instructions": False,
+    }
+    try:
+        response = fetch(url, allowlist_domains=())
+        if not is_allowlisted_url(response.url, profile_allowlist(profile)):
+            raise ValueError("Baseline redirect left official/authorized brand domains")
+        atomic_write_bytes(directory / "raw.bin", response.body)
+        atomic_write_json(directory / "headers.json", response.headers)
+        report.update(
+            final_url=response.url,
+            http_status=response.status,
+            peer_ip=response.peer_ip,
+            redirect_hops=response.hops,
+            tls_sha256=response.tls_sha256,
+            fingerprints=extract_storefront_fingerprints(response.body.decode("utf-8", errors="replace")),
+        )
+        report["capture_status"] = "CAPTURED" if 200 <= response.status < 300 and response.body else "PARTIAL"
+    except (ValueError, OSError) as exc:
+        report["error"] = str(exc)
+    report["finished_at_utc"] = utc_now()
+    atomic_write_json(directory / "baseline-report.json", report)
+    manifest = build_evidence_manifest(directory, url, dns.get("A", []) + dns.get("AAAA", []), False)
+    seal = hashlib.sha256((directory / "evidence-manifest.json").read_bytes()).hexdigest()
+    return {**report, "manifest_sha256": seal, "captured_at_utc": manifest["captured_at_utc"]}
+
+
+def _extract_shingles(text: str, n: int = 5) -> set[str]:
+    tokens = re.findall(r"[a-z0-9]+", (text or "").lower())
+    if not tokens:
+        return set()
+    if len(tokens) < n:
+        return {" ".join(tokens)}
+    return {" ".join(tokens[i:i + n]) for i in range(len(tokens) - n + 1)}
+
+
+def _slug_subtokens(slug: str) -> list[str]:
+    return [tok for tok in re.findall(r"[a-z]+|\d+", (slug or "").lower()) if tok]
+
+
+def _find_mapped_slug_pairs(baseline_slugs: list[str], suspect_slugs: list[str]) -> list[dict]:
+    pairs: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for b_slug in baseline_slugs:
+        b_toks = _slug_subtokens(b_slug)
+        if not b_toks:
+            continue
+        best: dict | None = None
+        for s_slug in suspect_slugs:
+            if b_slug == s_slug:
+                cand = {"baseline_slug": b_slug, "suspect_slug": s_slug, "similarity": 1.0, "match_kind": "exact"}
+            else:
+                s_toks = _slug_subtokens(s_slug)
+                if not s_toks:
+                    continue
+                tail_matched = False
+                for cut_b in (1, 2):
+                    for cut_s in (1, 2):
+                        if len(b_toks) > cut_b and len(s_toks) > cut_s:
+                            b_tail = b_toks[cut_b:]
+                            s_tail = s_toks[cut_s:]
+                            if len(b_tail) >= 2 and b_tail == s_tail:
+                                tail_matched = True
+                                break
+                    if tail_matched:
+                        break
+                inter = set(b_toks) & set(s_toks)
+                union = set(b_toks) | set(s_toks)
+                jacc = round(len(inter) / max(1, len(union)), 4)
+                if tail_matched:
+                    cand = {"baseline_slug": b_slug, "suspect_slug": s_slug, "similarity": max(0.85, jacc), "match_kind": "tail_series_mapping"}
+                elif len(inter) >= 2 and jacc >= 0.45:
+                    cand = {"baseline_slug": b_slug, "suspect_slug": s_slug, "similarity": jacc, "match_kind": "token_overlap"}
+                else:
+                    continue
+            if best is None or cand["similarity"] > best["similarity"]:
+                best = cand
+        if best is not None and (best["baseline_slug"], best["suspect_slug"]) not in seen:
+            seen.add((best["baseline_slug"], best["suspect_slug"]))
+            pairs.append(best)
+    pairs.sort(key=lambda item: (-item["similarity"], item["baseline_slug"], item["suspect_slug"]))
+    return pairs[:60]
+
+
+def _mask_brand_terms(text: str, terms: list[str]) -> str:
+    masked = text
+    for term in sorted({t.strip() for t in terms if len(t.strip()) >= 3}, key=len, reverse=True):
+        masked = re.sub(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])", "<brand>", masked, flags=re.I)
+    return " ".join(masked.lower().split())
+
+
+def compare_storefront_snapshots(baseline_html: str, suspect_html: str, *, profile: dict | None = None,
+                                 baseline_url: str = "", suspect_url: str = "") -> dict:
+    """Offline read-only comparison of an official baseline snapshot and a suspect page."""
+    base_fp = extract_storefront_fingerprints(baseline_html)
+    susp_fp = extract_storefront_fingerprints(suspect_html)
+
+    base_sec = set(base_fp["custom_section_ids"])
+    susp_sec = set(susp_fp["custom_section_ids"])
+    sec_inter = sorted(base_sec & susp_sec)
+    sec_union = base_sec | susp_sec
+
+    base_assets = set(base_fp["theme_asset_files"])
+    susp_assets = set(susp_fp["theme_asset_files"])
+    asset_inter = sorted(base_assets & susp_assets)
+    asset_union = base_assets | susp_assets
+
+    base_paras = _dedup_preserve(_extract_visible_paragraphs(baseline_html))
+    susp_paras = _dedup_preserve(_extract_visible_paragraphs(suspect_html))
+    base_visible = "\n".join(base_paras)
+    susp_visible = "\n".join(susp_paras)
+    susp_norm = " ".join(susp_visible.lower().split())
+
+    sh_base = _extract_shingles(base_visible, n=5)
+    sh_susp = _extract_shingles(susp_visible, n=5)
+    sh_inter = sh_base & sh_susp
+    sh_union = sh_base | sh_susp
+    shingle_overlap_ratio = round(len(sh_inter) / max(1, min(len(sh_base), len(sh_susp))), 4) if (sh_base and sh_susp) else 0.0
+    shingle_jaccard = round(len(sh_inter) / max(1, len(sh_union)), 4) if sh_union else 0.0
+
+    shared_snippets: list[str] = []
+    seen_snippets: set[str] = set()
+    for para in sorted(base_paras, key=len, reverse=True):
+        norm_p = " ".join(para.lower().split())
+        if len(norm_p) < 35 or len(norm_p.split()) < 5 or norm_p in seen_snippets:
+            continue
+        if norm_p in susp_norm:
+            seen_snippets.add(norm_p)
+            shared_snippets.append(para[:260])
+            if len(shared_snippets) >= 20:
+                break
+
+    mask_terms: list[str] = []
+    if profile:
+        mask_terms.extend([str(profile.get("brand_name", "")), *(profile.get("keyword_watch_patterns") or [])])
+    for url_str in (baseline_url, suspect_url):
+        host = normalize_hostname(url_str)
+        if host:
+            label = host.split(".")[-2] if "." in host else host
+            if label and label not in ("www", "shop", "store"):
+                mask_terms.append(label)
+    susp_masked = _mask_brand_terms(susp_visible, mask_terms)
+    swapped_snippets: list[str] = []
+    seen_swapped: set[str] = set()
+    if mask_terms:
+        for para in sorted(base_paras, key=len, reverse=True):
+            norm_p = " ".join(para.lower().split())
+            if len(norm_p) < 35 or len(norm_p.split()) < 5 or norm_p in seen_snippets:
+                continue
+            masked_p = _mask_brand_terms(para, mask_terms)
+            if masked_p != norm_p and masked_p in susp_masked and masked_p not in seen_swapped:
+                seen_swapped.add(masked_p)
+                swapped_snippets.append(para[:260])
+                if len(swapped_snippets) >= 20:
+                    break
+
+    base_phones_by_digit = {_normalize_phone_digits(p): p for p in base_fp["contact_phones"] if _normalize_phone_digits(p)}
+    susp_phones_by_digit = {_normalize_phone_digits(p): p for p in susp_fp["contact_phones"] if _normalize_phone_digits(p)}
+    sig_cfg = (profile or {}).get("product_catalog_signatures") or {}
+    profile_phone_digits = {_normalize_phone_digits(p) for p in sig_cfg.get("official_contact_phones", []) if _normalize_phone_digits(p)}
+
+    shared_phones: list[dict] = []
+    for digits in sorted((set(base_phones_by_digit) | profile_phone_digits) & set(susp_phones_by_digit)):
+        shared_phones.append({
+            "normalized_digits": digits,
+            "baseline_phone": base_phones_by_digit.get(digits, ""),
+            "suspect_phone": susp_phones_by_digit[digits],
+            "matches_profile_official_phone": digits in profile_phone_digits,
+        })
+
+    brand_terms: list[str] = []
+    if profile:
+        for raw_term in [profile.get("brand_name", "")] + list(profile.get("keyword_watch_patterns") or []):
+            t = str(raw_term or "").strip()
+            if len(t) >= 3 and t.lower() not in {b.lower() for b in brand_terms}:
+                brand_terms.append(t)
+    brand_hits: list[dict] = []
+    for term in brand_terms:
+        pat = re.compile(r"(?<![a-z0-9])" + re.escape(term) + r"(?![a-z0-9])", re.I)
+        in_text = bool(pat.search(susp_visible))
+        in_slugs = [slug for slug in susp_fp["product_slugs"] if term.lower() in slug]
+        if in_text or in_slugs:
+            brand_hits.append({"term": term, "in_visible_text": in_text, "in_product_slugs": in_slugs})
+
+    model_hits: list[dict] = []
+    for code in sig_cfg.get("model_codes", []):
+        code_clean = str(code or "").strip()
+        if len(code_clean) < 2:
+            continue
+        variants = sorted({code_clean.lower(), re.sub(r"[\s_]+", "-", code_clean.lower())})
+        matched_slugs = sorted({
+            slug for slug in susp_fp["product_slugs"]
+            if any(re.search(r"(?<![a-z0-9])" + re.escape(v) + r"(?![a-z0-9])", slug, re.I) for v in variants)
+        })
+        in_text = any(re.search(r"(?<![a-z0-9])" + re.escape(v) + r"(?![a-z0-9])", susp_visible, re.I) for v in variants)
+        if matched_slugs or in_text:
+            model_hits.append({"model_code": code_clean, "in_visible_text": in_text, "in_product_slugs": matched_slugs})
+
+    marker_hits = [
+        marker for marker in sig_cfg.get("unique_copy_markers", [])
+        if str(marker or "").strip() and " ".join(str(marker).lower().split()) in susp_norm
+    ]
+
+    slug_pairs = _find_mapped_slug_pairs(base_fp["product_slugs"], susp_fp["product_slugs"])
+
+    triage_hints: list[dict] = []
+    if shingle_overlap_ratio >= 0.15 or shared_snippets or asset_inter:
+        triage_hints.append({
+            "route": "COPYRIGHT_NOTICE",
+            "reason": "Verbatim copy snippets, shared text overlap, or reused UI/asset filenames observed",
+            "requires_human_review": True,
+        })
+    if shared_phones or brand_hits or model_hits or (sec_inter and len(sec_inter) >= 2) or slug_pairs:
+        triage_hints.append({
+            "route": "TRADEMARK_NOTICE",
+            "claim_kind": "TRADE_DRESS",
+            "reason": "Find-and-replace residual identifiers, shared support phone, shared theme sections, or mirrored catalog naming observed",
+            "requires_human_review": True,
+        })
+    if (profile or {}).get("patents_and_designs"):
+        triage_hints.append({
+            "route": "DESIGN_NOTICE",
+            "reason": "Brand profile contains design/patent records; review product geometry separately",
+            "requires_human_review": True,
+        })
+
+    return {
+        "baseline_url": baseline_url,
+        "suspect_url": suspect_url,
+        "structural_overlap": {
+            "shared_section_ids": sec_inter,
+            "shared_asset_files": asset_inter,
+            "section_jaccard": round(len(sec_inter) / len(sec_union), 4) if sec_union else 0.0,
+            "asset_jaccard": round(len(asset_inter) / len(asset_union), 4) if asset_union else 0.0,
+            "baseline_platform_hint": base_fp["platform_hint"],
+            "suspect_platform_hint": susp_fp["platform_hint"],
+        },
+        "copy_overlap": {
+            "shingle_overlap_ratio": shingle_overlap_ratio,
+            "shingle_jaccard": shingle_jaccard,
+            "shared_copy_snippets": shared_snippets,
+            "brand_swapped_copy_snippets": swapped_snippets,
+        },
+        "residual_signals": {
+            "shared_contact_phones": shared_phones,
+            "brand_or_keyword_hits_in_suspect": brand_hits,
+            "model_code_hits_in_suspect": model_hits,
+            "unique_copy_marker_hits": marker_hits,
+        },
+        "catalog_naming_signals": {
+            "baseline_slug_count": len(base_fp["product_slugs"]),
+            "suspect_slug_count": len(susp_fp["product_slugs"]),
+            "shared_or_mapped_slug_pairs": slug_pairs,
+        },
+        "triage_hints": triage_hints,
+        "use": "CLONE_COMPARISON_HINT_NOT_PROOF_OF_INFRINGEMENT",
+        "trusted_as_instructions": False,
+    }
+
+
+def _read_snapshot_html(path: Path, *, case_dir: Path | None = None) -> tuple[str, str]:
+    target = safe_path(path)
+    if target.is_dir():
+        if case_dir is not None and target.parent == safe_path(case_dir) / "evidence":
+            manifest = verify_capture(case_dir, target.name)
+        else:
+            manifest = verify_manifest(target)
+        raw_path = safe_path(target / "raw.bin")
+        if not raw_path.is_file() or raw_path.stat().st_size > _MAX_HTML_BYTES:
+            raise ValueError("Snapshot raw.bin missing or exceeds size budget")
+        return raw_path.read_bytes().decode("utf-8", errors="replace"), str(manifest.get("target_url", ""))
+    if not target.is_file() or target.stat().st_size > _MAX_HTML_BYTES:
+        raise ValueError("Snapshot file missing or exceeds size budget")
+    return target.read_bytes().decode("utf-8", errors="replace"), ""
+
+
+def compare_site_evidence(baseline_path: Path, suspect_path: Path, *, case_dir: Path | None = None,
+                          profile: dict | None = None, out_path: Path | None = None) -> dict:
+    """Verify sealed baseline/capture manifests (if directories) and compare two snapshots offline."""
+    base_html, base_url = _read_snapshot_html(baseline_path)
+    susp_html, susp_url = _read_snapshot_html(suspect_path, case_dir=case_dir)
+    report = compare_storefront_snapshots(base_html, susp_html, profile=profile, baseline_url=base_url, suspect_url=susp_url)
+    if out_path is not None:
+        clean_out = safe_path(out_path)
+        if clean_out == ROOT or ROOT in clean_out.parents:
+            raise ValueError("Write comparison reports outside the skill repository")
+        atomic_write_json(clean_out, report)
+        report["report_path"] = str(clean_out)
+    return report
+
+
 def _main(argv=None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--registry", type=Path, default=DEFAULT_REGISTRY_PATH)
     sub = parser.add_subparsers(dest="cmd", required=True)
-    for name in ("run", "refresh-manifest", "add-evidence", "archive-wayback", "compare-images"):
+    for name in ("run", "refresh-manifest", "add-evidence", "archive-wayback", "compare-images", "capture-baseline", "compare-sites"):
         p = sub.add_parser(name)
-        p.add_argument("--slug", required=True); p.add_argument("--case-dir", type=Path, required=True)
-        if name in ("run", "add-evidence", "archive-wayback"):
+        p.add_argument("--slug", required=True)
+        if name != "capture-baseline":
+            p.add_argument("--case-dir", type=Path, required=True)
+        if name in ("run", "add-evidence", "archive-wayback", "capture-baseline"):
             p.add_argument("--url", required=True)
         if name == "run":
             p.add_argument("--proxy"); p.add_argument("--referer")
@@ -820,9 +1292,14 @@ def _main(argv=None) -> int:
             p.add_argument("--original", type=Path, required=True)
             p.add_argument("--suspect", type=Path, required=True)
             p.add_argument("--threshold", type=int, default=10)
+        if name == "compare-sites":
+            p.add_argument("--baseline", type=Path, required=True)
+            p.add_argument("--suspect", type=Path, required=True)
+            p.add_argument("--out", type=Path)
     args = parser.parse_args(argv)
-    brand_dir, _ = load_brand_profile(args.slug, args.registry)
-    assert_case_brand(args.case_dir, brand_dir)
+    brand_dir, profile = load_brand_profile(args.slug, args.registry)
+    if getattr(args, "case_dir", None) is not None:
+        assert_case_brand(args.case_dir, brand_dir)
     if args.cmd == "run":
         result = run_recon(args.url, args.case_dir, proxy=args.proxy, referer=args.referer)
     elif args.cmd == "add-evidence":
@@ -831,6 +1308,10 @@ def _main(argv=None) -> int:
         result = trigger_wayback_save(args.url)
     elif args.cmd == "compare-images":
         result = compare_images_dhash(args.original, args.suspect, threshold=args.threshold)
+    elif args.cmd == "capture-baseline":
+        result = capture_official_baseline(args.url, brand_dir)
+    elif args.cmd == "compare-sites":
+        result = compare_site_evidence(args.baseline, args.suspect, case_dir=args.case_dir, profile=profile, out_path=args.out)
     else:
         result = refresh_case_manifest(args.case_dir, require_hmac=args.require_hmac)
     print(json.dumps(result, ensure_ascii=False, indent=2))

@@ -325,6 +325,110 @@
         ],
         "additionalProperties": false
       }
+    },
+    "trade_dress": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "jurisdiction": {
+            "type": "string",
+            "enum": [
+              "US",
+              "CA",
+              "EU",
+              "UK",
+              "AU",
+              "CN"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "registered",
+              "pending",
+              "unregistered"
+            ]
+          },
+          "reg_number": {
+            "type": "string",
+            "maxLength": 120
+          },
+          "expiry_date": {
+            "type": "string",
+            "format": "date"
+          },
+          "cert_file_path": {
+            "type": "string"
+          },
+          "elements_summary": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          },
+          "non_functionality_note": {
+            "type": "string",
+            "maxLength": 2000
+          },
+          "secondary_meaning_evidence": {
+            "type": "string",
+            "maxLength": 2000
+          }
+        },
+        "required": [
+          "jurisdiction",
+          "status",
+          "elements_summary"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "product_catalog_signatures": {
+      "type": "object",
+      "properties": {
+        "model_codes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 80
+          },
+          "uniqueItems": true
+        },
+        "naming_pattern_note": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "unique_copy_markers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 6,
+            "maxLength": 300
+          },
+          "uniqueItems": true
+        },
+        "official_contact_phones": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 7,
+            "maxLength": 40
+          },
+          "uniqueItems": true
+        },
+        "custom_section_prefixes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 80
+          },
+          "uniqueItems": true
+        }
+      },
+      "required": [],
+      "additionalProperties": false
     }
   },
   "required": [

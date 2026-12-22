@@ -16,7 +16,7 @@
 | 业务场景 | 能为你做什么 |
 | --- | --- |
 | **品牌资产一次建档** | 统一保管企业主体、官方与授权白名单域名（防止误投诉自家站点或授权经销商），以及商标、版权、外观专利证书和公开归档代理联系人 |
-| **涉案页面快速留证** | 抓取侵权网站快照并固定原始文件清单，自动补全域名注册商、托管服务器及网络归属线索；支持用本地密钥签名防止证据被误改 |
+| **涉案页面快速留证** | 抓取侵权网站快照并固定原始文件清单，自动补全域名注册商、托管服务器及网络归属线索；支持官网基线留证与双站复刻线索比对（挖掘模板结构、高重合文案、找替换残迹与命名映射），支持用本地密钥签名防止证据被误改 |
 | **盗图与视觉抄袭初筛** | 无需安装额外看图软件，直接比对官网产品原图和山寨站截图的视觉相似度，帮你快速挑出重点抄袭页面 |
 | **合规起草投诉函（带隐私保护）** | 内置美国 DMCA、欧盟 DSA、商标/假货/支付欺诈等投诉模板；如果某个平台会公开投诉内容（如 **Lumen Database** 公共档案库），系统会自动拦截直连并切换为代理联系人，避免经办人姓名和真实邮箱暴露 |
 | **工单催办与下线巡检** | 自动统计哪些投诉超时未回复该催办、哪些被要求补充材料；批量复查山寨网址是否真正打不开，或是否已被域名注册商冻结（如 `clienthold` 停解析状态） |
@@ -98,15 +98,19 @@ python3 scripts/brand_registry.py check-allowlist --slug example-brand --url "ht
 <summary>建案、抓包、加截图与盗图比对命令（点击展开）</summary>
 
 ```bash
-# 1. 创建案件（侵权类型支持 COPYRIGHT_CLONE / TRADEMARK_IMPERSONATION / COUNTERFEIT_GOODS / DESIGN_PATENT_COPY / PHISHING_OR_FAKE_TRACKING）
+# 1. 创建案件（侵权类型支持 COPYRIGHT_CLONE / TRADEMARK_IMPERSONATION / COUNTERFEIT_GOODS / DESIGN_PATENT_COPY / TRADE_DRESS_CLONE / PHISHING_OR_FAKE_TRACKING）
 python3 scripts/case_manager.py create --slug example-brand \
-  --url "https://suspect.example/product" --types COPYRIGHT_CLONE
+  --url "https://suspect.example/product" --types COPYRIGHT_CLONE TRADE_DRESS_CLONE
 
 export CASE_DIR="填入上一步返回的 case_dir 路径"
 
-# 2. 抓取网页及域名/IP归属线索
+# 2. 抓取官网基线与目标站网页及域名/IP归属线索
+python3 scripts/recon_target.py capture-baseline --slug example-brand --url "https://brand.example/"
 python3 scripts/recon_target.py run --slug example-brand \
   --case-dir "$CASE_DIR" --url "https://suspect.example/product"
+python3 scripts/recon_target.py compare-sites --slug example-brand --case-dir "$CASE_DIR" \
+  --baseline "$HOME/.gemini/brand-protection/example-brand/baselines/BASE-xxx" \
+  --suspect "$CASE_DIR/evidence/CAP-xxx"
 
 # 3. 补充本地截图或其他材料，并校验证据清单未被修改（如启用本地签名可附带 --require-hmac）
 python3 scripts/recon_target.py add-evidence --slug example-brand \
@@ -151,7 +155,7 @@ python3 scripts/packets.py --slug example-brand --case-dir "$CASE_DIR" \
 
 **常用投诉路线 (`route`) 与主张类型 (`claims[].kind`) 对照**：
 - `COPYRIGHT_NOTICE` → `COPYRIGHT`（现行版权模板适用 `US` 美国 DMCA）
-- `TRADEMARK_NOTICE` → `TRADEMARK` / `COUNTERFEIT`
+- `TRADEMARK_NOTICE` → `TRADEMARK` / `COUNTERFEIT` / `TRADE_DRESS`
 - `DESIGN_NOTICE` → `DESIGN`
 - `ABUSE_REPORT` → `PHISHING`
 - `DSA_NOTICE` → 上述各类均可（要求地区 `EU` 且服务商角色 `hosting`）
@@ -262,7 +266,8 @@ python3 scripts/ct_radar.py --slug example-brand --triage-domain "lookalike-susp
 | 运营与法务常用参考 | 说明 |
 | --- | --- |
 | [投诉通道选择攻略](references/channel-playbook.md) | 域名注册商、服务器托管、CDN、支付机构、SaaS 与搜索广告渠道特点及 **Lumen** 隐私提示 |
-| [法域与权利对应指南](references/legal-jurisdictions.md) | 美国 DMCA、欧盟 DSA 第 16 条、商标假货、外观设计等路由条件说明 |
+| [独立换牌全站复刻指南](references/storefront-clone-playbook.md) | 针对换牌 1:1 复刻站的找替换残迹挖掘、四轨分拆（DMCA / 商业外观 / 外观专利 / 生态）与避坑 |
+| [法域与权利对应指南](references/legal-jurisdictions.md) | 美国 DMCA、欧盟 DSA 第 16 条、商标/商业外观、假货、外观设计等路由条件说明 |
 | [升级节奏与反通知处置](references/escalation-and-counter-notice.md) | 二三轮升级催办要点及收到对方反通知后的处理清单 |
 | [海关备案与产品安全通报](references/customs-and-safety.md) | 涉及跨境假货或安全隐患产品时的边境/监管通报参考 |
 | [域名/主机/CDN 通知模板](templates/notices-registrar-hosting-cdn.md) | 基础设施类投诉函参考格式 |
@@ -281,7 +286,7 @@ python3 scripts/ct_radar.py --slug example-brand --triage-domain "lookalike-susp
 - `references/host-contract.md` & `references/policy-sources.json`：[宿主接入契约](references/host-contract.md) 与 [政策依据索引](references/policy-sources.json)
 - `templates/profile.schema.json`：[品牌档案闭环 Schema](templates/profile.schema.json)
 - `docs/audit-remediation.md` & `docs/source-checksums.json`：[39 项安全审计台账](docs/audit-remediation.md) 与 [源码 SHA-256 校验清单](docs/source-checksums.json)
-- `tests/`：离线回归、安全负向测试与 CLI 集成测试套件（当前共 168 项测试；测试过程中网络与 RDAP/DoH 响应采用 Mock 数据，投入真实生产前需结合企业 `Send-As` 发件权限与真实公网样本验证）
+- `tests/`：离线回归、安全负向测试与 CLI 集成测试套件（当前共 178 项测试；测试过程中网络与 RDAP/DoH 响应采用 Mock 数据，投入真实生产前需结合企业 `Send-As` 发件权限与真实公网样本验证）
 
 ### 历史旧版案件迁移提示
 

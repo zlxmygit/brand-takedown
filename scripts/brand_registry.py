@@ -171,7 +171,7 @@ def validate_profile(profile: dict, base_dir: Path | None = None) -> list[str]:
                 errors.append("Original/source URLs must be on an official domain")
         except ValueError:
             errors.append(f"Invalid source URL: {url!r}")
-    for section in ("trademarks", "patents_and_designs"):
+    for section in ("trademarks", "patents_and_designs", "trade_dress"):
         for item in profile.get(section, []):
             if item.get("status", "registered") == "registered" and not item.get("reg_number", "").strip():
                 errors.append(f"{section}: registered rights require reg_number")
@@ -198,7 +198,7 @@ def register_brand(brand_slug: str, data_dir: Path, profile: dict, registry_path
     if errors:
         raise ValueError("Invalid brand profile: " + "; ".join(errors))
     normalized = json.loads(json.dumps(profile))
-    for section in ("trademarks", "patents_and_designs"):
+    for section in ("trademarks", "patents_and_designs", "trade_dress"):
         for item in normalized.get(section, []):
             for key in ("cert_file_path", "drawings_file_path"):
                 if item.get(key):

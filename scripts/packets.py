@@ -20,10 +20,17 @@ from recon_target import verify_capture
 from storage import atomic_write_bytes, atomic_write_json, locked, read_json, safe_path
 
 ROUTES = {
-    "COPYRIGHT_NOTICE": {"COPYRIGHT"}, "TRADEMARK_NOTICE": {"TRADEMARK", "COUNTERFEIT"},
+    "COPYRIGHT_NOTICE": {"COPYRIGHT"}, "TRADEMARK_NOTICE": {"TRADEMARK", "COUNTERFEIT", "TRADE_DRESS"},
     "DESIGN_NOTICE": {"DESIGN"}, "ABUSE_REPORT": {"PHISHING"},
-    "SAFETY_REFERRAL": {"PRODUCT_SAFETY"}, "REGULATORY_FILING": {"COPYRIGHT", "TRADEMARK", "COUNTERFEIT", "DESIGN", "PHISHING", "PRODUCT_SAFETY"},
-    "DSA_NOTICE": {"COPYRIGHT", "TRADEMARK", "COUNTERFEIT", "DESIGN", "PHISHING", "PRODUCT_SAFETY"},
+    "SAFETY_REFERRAL": {"PRODUCT_SAFETY"}, "REGULATORY_FILING": {"COPYRIGHT", "TRADEMARK", "COUNTERFEIT", "DESIGN", "TRADE_DRESS", "PHISHING", "PRODUCT_SAFETY"},
+    "DSA_NOTICE": {"COPYRIGHT", "TRADEMARK", "COUNTERFEIT", "DESIGN", "TRADE_DRESS", "PHISHING", "PRODUCT_SAFETY"},
+}
+CLAIM_RIGHT_SECTIONS = {
+    "COPYRIGHT": "copyright_originals",
+    "TRADEMARK": "trademarks",
+    "COUNTERFEIT": "trademarks",
+    "DESIGN": "patents_and_designs",
+    "TRADE_DRESS": "trade_dress",
 }
 PLACEHOLDERS = re.compile(r"\{\{.*?\}\}|<SKILL_DIR>|<target_url>", re.S)
 MAX_ATTACHMENTS_BYTES = 15 * 1024 * 1024
@@ -124,10 +131,9 @@ def _validate_request(case_dir: Path, request: dict) -> tuple[dict, dict, dict]:
             if not entry or not entry["size_bytes"] or ref["filename"] in ("recon-report.json", "headers.json"):
                 raise ValueError("Select substantive, nonempty evidence, not capture metadata")
         kind = claim["kind"]
-        sections = {"COPYRIGHT": "copyright_originals", "TRADEMARK": "trademarks", "COUNTERFEIT": "trademarks", "DESIGN": "patents_and_designs"}
-        if kind in sections:
+        if kind in CLAIM_RIGHT_SECTIONS:
             index = claim.get("right_index")
-            rights = profile.get(sections[kind], [])
+            rights = profile.get(CLAIM_RIGHT_SECTIONS[kind], [])
             if type(index) is not int or not 0 <= index < len(rights):
                 raise ValueError("Claim needs a valid right_index")
             right = rights[index]
@@ -159,7 +165,7 @@ def _prepare_packet(case_dir: Path, request: dict) -> dict:
     sources = []
     for claim in request["claims"]:
         sources.extend(safe_path(case_dir) / "evidence" / ref["capture_id"] / ref["filename"] for ref in claim["evidence"])
-        section = {"COPYRIGHT": "copyright_originals", "TRADEMARK": "trademarks", "COUNTERFEIT": "trademarks", "DESIGN": "patents_and_designs"}.get(claim["kind"])
+        section = CLAIM_RIGHT_SECTIONS.get(claim["kind"])
         if section:
             right = profile[section][claim["right_index"]]
             sources.extend(Path(right[k]) for k in ("cert_file_path", "drawings_file_path") if right.get(k))
@@ -178,13 +184,18 @@ def _prepare_packet(case_dir: Path, request: dict) -> dict:
         attachments.append({"filename": name, "sha256": _digest(content), "size_bytes": len(content)})
     lines = ["Dear Review Team,", "", f"{profile['legal_entity_name_en']} requests review of the following alleged issues.",
              f"Selected route: {request['route']}; scope: {request['scope_reason']}", ""]
+    contains_unregistered_td = False
     for claim in request["claims"]:
         lines.extend([f"URL: {claim['target_url']}", f"Claim: {claim['kind']}", f"Allegation: {claim['statement']}",
                       f"Observed comparison/facts: {claim['comparison_or_observed_facts']}", f"Basis for review: {claim['legal_basis']}"])
-        section = {"COPYRIGHT": "copyright_originals", "TRADEMARK": "trademarks", "COUNTERFEIT": "trademarks", "DESIGN": "patents_and_designs"}.get(claim["kind"])
+        section = CLAIM_RIGHT_SECTIONS.get(claim["kind"])
         if section:
-            right = {k: v for k, v in profile[section][claim["right_index"]].items() if not k.endswith("file_path")}
+            raw_right = profile[section][claim["right_index"]]
+            right = {k: v for k, v in raw_right.items() if not k.endswith("file_path")}
             lines.append("Rights record: " + json.dumps(right, ensure_ascii=False))
+            if claim["kind"] == "TRADE_DRESS" and raw_right.get("status", "registered") == "unregistered":
+                contains_unregistered_td = True
+                lines.append("Note: Unregistered trade dress claims generally require proof of non-functionality and secondary meaning and may not be actionable through standard platform IP portals without a registration or court order.")
         if claim["kind"] == "PRODUCT_SAFETY":
             lines.append("Specific requirement and observed defect: " + claim["specific_requirement_and_defect"])
         lines.append("")
@@ -212,6 +223,7 @@ def _prepare_packet(case_dir: Path, request: dict) -> dict:
         "channel_id": channel["channel_id"], "endpoint": channel["target_endpoint"], "tier": channel.get("pending_tier", 1),
         "from_addr": signer["legal_email"], "signatory_mode": signatory_mode,
         "public_archive_expected": bool(request.get("public_archive_expected")),
+        "contains_unregistered_trade_dress": contains_unregistered_td,
         "disclosure_advisory": "Notices may be forwarded to the merchant and indexed in public archives (e.g., Lumen Database); redact personal PII before approval.",
         "subject": request["subject"], "request": request,
         "body_sha256": _digest(body.encode("utf-8")), "attachments": attachments, "created_at": utc_now()}

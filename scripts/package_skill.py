@@ -14,6 +14,7 @@ FILES = (
     "scripts/doctor.py", "scripts/package_skill.py", "templates/profile.schema.json", "examples/sample-profile.json",
     "references/channel-playbook.md", "references/legal-jurisdictions.md", "references/customs-and-safety.md",
     "references/escalation-and-counter-notice.md", "references/policy-sources.json", "references/host-contract.md",
+    "references/storefront-clone-playbook.md",
     "templates/notices-saas-payment-phishing.md", "templates/notices-registrar-hosting-cdn.md", "templates/notices-escalation-chaser.md",
     "docs/audit-remediation.md", "tests/common.py", "tests/test_brand_registry.py", "tests/test_case_manager.py",
     "tests/test_recon_and_radar.py", "tests/test_liveness_and_eml.py", "tests/test_safe_http.py", "tests/test_storage.py",

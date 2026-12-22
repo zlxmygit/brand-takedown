@@ -14,6 +14,10 @@ TRADEMARK / COUNTERFEIT：核对属地、登记/未登记状态、商品服务�
 15 U.S.C. §§ 1114、1125(a) 等依据不得混用或由品牌关键词自动选择。
 加拿大 Notice-and-Notice、Passing Off、欧盟商标、英国、澳大利亚及中国路径均须独立审核。
 
+TRADE_DRESS：区分已注册（`registered`，须附证书）与未注册（`unregistered`）商业外观。未注册商业外观
+（如 Lanham Act § 43(a)）须人工审核非功能性（non-functionality）、第二含义（secondary meaning）与来源混淆证据；
+不得将商业外观混入 DMCA 版权通知（`COPYRIGHT_NOTICE`），且部分平台表单在无注册证或法院命令时可能不予下架。
+
 DESIGN：核对有效权利、保护范围、对比图及地域，不能从商品外形相似直接得出侵权结论。
 PHISHING：必须有具体冒充和凭证/资金诱骗事实，公开支付公钥、共享像素或平台源码只是线索。
 PRODUCT_SAFETY：须指定适用产品法规、具体要求和已观察缺陷，不能因品类包含锂电池就预填危险断言。

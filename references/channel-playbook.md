@@ -11,7 +11,8 @@ Shopify 的版权政策明确提示投诉及联系方式可能提供给发布者
 
 ## 通道不是自动封禁指令
 
-Shopify / 其他 SaaS：独立选择版权、商标或真实欺诈路径，使用精确内容 URL。
+针对换牌全站 1:1 复刻案件的拆轨与避坑流程，另见 [storefront-clone-playbook.md](storefront-clone-playbook.md)。
+Shopify / 其他 SaaS：独立选择版权、商标/商业外观或真实欺诈路径，使用精确内容 URL；未注册商业外观在平台端通常面临更高举证门槛，应优先将原创图文/代码抄袭拆分至 DMCA 版权通道。
 Stripe / PayPal / 收单方：核对真实服务商及收款关联；公钥不是秘密，也不能单独证明商户归属或违法。
 Safe Browsing / 反钓鱼：只提交确有支撑的安全事实，不把一切商业争议标为钓鱼。
 Cloudflare / CDN / 主机：先确认当前角色；边缘 IP 不等于源站，CDN 也可能提供不同托管产品。

@@ -1,5 +1,16 @@
 # 更新日志
 
+## v1.5.0
+
+- 针对**独立换牌全站 1:1 复刻（Brand-Swapped Storefront Clone）**场景升级完整证据链与投诉拆轨能力：
+  - `profile.schema.json` 与 `brand_registry.py` 新增可选 `trade_dress`（支持 `registered` / `pending` / `unregistered` 状态与证书校验）与 `product_catalog_signatures`（型号代码、独有文案特征、官方客服电话、自定义主题前缀）。
+  - `case_manager.py` 的 `INFRINGING_TYPES` 新增 `TRADE_DRESS_CLONE`；`packets.py` 新增 `TRADE_DRESS` 主张支持（适配 `TRADEMARK_NOTICE` / `DSA_NOTICE` / `REGULATORY_FILING`，严禁混入 US DMCA `COPYRIGHT_NOTICE`，并对未注册商业外观显式附加高门槛提醒）。
+  - 增强 `recon_target.py` 的 `extract_storefront_fingerprints`（提取页面标题、Shopify Shop ID、自定义 section ID、静态资源文件名、商品 slug、可见邮箱与电话），并新增 `capture-baseline` 官网基线只读采集与 `compare-sites` 离线双站复刻比对子命令（输出结构重合、高重合文案、找替换漏网残迹及商品命名映射对，均标记 `CLONE_COMPARISON_HINT_NOT_PROOF_OF_INFRINGEMENT`）。
+  - 新增 [独立换牌全站复刻处置手册](references/storefront-clone-playbook.md)，同步更新法域规则、通道指南、模板与离线回归测试（共 178 项测试）。
+  - 修复 `recon_target.py` `query_rdap` 单候选域 TLS/传输异常处理，确保子域名（如 `www.`）遇 TLS 记录层故障时平滑回退至可注册主域。
+  - 优化 `extract_storefront_fingerprints`：`ga_ids` 大小写精确匹配（避免误抓 `g-recaptcha`）、`page_title` 执行 HTML 实体反转义、`custom_section_ids` 过滤纯十六进制 App Block ID，并兼容 `/sitemap_products_*.xml` 商品目录提取。
+  - `compare_storefront_snapshots` 新增品牌词掩码去噪比对（`brand_swapped_copy_snippets`），自动识别「仅替换品牌名」的换牌重合句，并在 [独立换牌全站复刻处置手册](references/storefront-clone-playbook.md) 补充独立站 `429` 限流下的合规只读 Sitemap 与 `add-evidence` 导入策略（严禁伪装 UA 绕过）。
+
 ## v1.4.0
 
 - 在 `recon_target.py` 新增零依赖 64-bit 差异感知哈希 (`dHash`) 图片比对能力与 `compare-images` 子命令：支持纯标准库解码 8-bit PNG（过滤类型 `0..4`、色彩类型 `0/2/3/4/6`）与未压缩 `8/24/32`-bit BMP（macOS 可回退至 `/usr/bin/sips`），输出汉明距离与 `VISUAL_SIMILARITY_HINT_NOT_PROOF_OF_INFRINGEMENT` 辅助复核线索。
